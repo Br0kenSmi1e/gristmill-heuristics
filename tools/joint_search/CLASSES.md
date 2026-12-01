@@ -68,14 +68,27 @@ landed classes.
   integer variables in the ILP.
 
   Prescribed order (each stage gates the next):
-  - **Stage A — size the prize** (hours, guard-safe, no new deps):
-    extend diag_parallel.py from Brent bounds to per-op time_i(k) from
-    the calibration rates (GEMM-class saturates threads; streaming/
-    permute/lincomb leave threads idle). Report realistic makespan
-    bounds per train problem. FREE SIDEBAR: adc2 C-014 is a FLOP-exact
-    tie in the serial metric — compare DAG width of ours vs
-    benches/candidates/adc2_gristmill.json; a makespan metric may break
-    the tie without a new structural class.
+  - **Stage A — size the prize [DONE 2026-12-01]**:
+    diag_parallel.py now prices every op at t1/t16 calibration rates
+    (per-op speedups: GEMM 5.7-8.5x, lincomb/permute/mul 0.5-2.7x,
+    reductions ~1.0x) and computes realistic makespan bounds under two
+    time_i(k) curves (ramp/frontier) x two allocation policies
+    (equal/cpfill). LB ceilings vs greedy-realized overlap wins
+    (serial-16/makespan): mp3 1.32-1.39 LB / 0.61-1.39 realized;
+    ccd 1.60-1.73 / 0.60-1.09; ccsd 1.86-2.03 / 0.68-1.47;
+    adc2 1.59-1.76 / 1.04-1.50 (full table in NOTES.md). Findings:
+    (i) idle-thread tail confirmed BIG at t16 — weak-scaling ops are
+    39.9% (ccd), 56.9% (ccsd), 88.9% (adc2) of serial-16 wall;
+    (ii) trap (2) numerically confirmed — naive equal-split loses
+    (0.60-0.70) on mp3/ccd/ccsd, CP-protective cpfill >=~1.0;
+    (iii) outcomes are CURVE-DOMINATED (adc2 cpfill: 1.04 ramp vs 1.50
+    frontier) — Stage B needs calibration records at intermediate
+    thread counts (4, 8) before its numbers are trustworthy;
+    (iv) greedy realizes only part of LB (gristmill ccsd LB 3.07 vs
+    1.14) — the gap is what Stage B's CP-SAT settles.
+    FREE SIDEBAR (C-014): NEGATIVE — our adc2 vs gristmill DAGs are
+    width-identical (W/CP 4.96); makespan comparisons are mixed within
+    ~9% across policies. Makespan does NOT break the adc2 tie.
   - **Stage B — post-pass scheduling** (days): CP-SAT (OR-Tools)
     RCPSP over the fixed emitted DAGs: interval vars, Cumulative rows
     for threads AND live bytes, moldable per-op thread quotas from

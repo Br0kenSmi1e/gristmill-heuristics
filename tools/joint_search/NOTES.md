@@ -394,6 +394,69 @@ Held-out scoreboard (flop ratio / wall-ratio model):
 
 B-009 (latent duplicate family-ctx entries) fixed alongside.
 
+## C-019 Stage A: per-op time_i(k) curves + realistic makespan bounds (2026-12-01)
+
+diag_parallel.py extended: each op priced with wallmodel at t=1 and t=16
+rates (clean_assumed), giving per-op 16-thread speedups s_i (GEMM-class
+5.7-8.5x; slow-GEMM 8.5x; lincomb/permute/mul 0.5-2.7x; reductions ~1.0x
+thread-flat). Two time_i(k) curves bracket the unknown intermediate
+scaling (calibration has only t1/t16 records): ramp (linear throughput
+to s at k=16) and frontier (perfect scaling to ceil(s), flat after). A
+greedy moldable list scheduler (two allocation policies: equal-split
+water-filling vs CP-protective cpfill) gives achievable makespans; LB(16)
+= max(CP_best, W1/16) per curve. Headline metric: overlap win =
+serial-16 wall / makespan (serial-16 = today's status quo, ops run
+serially with internal 16 threads).
+
+Overlap-win numbers at (16,64) [LB ramp/frontier ceiling; greedy bracket
+over 4 curve/policy combos; weak = share of serial-16 wall in ops with
+s<=3 (lincomb/permute/mul tail)]:
+
+| candidate | LB ceiling | greedy realized | weak share |
+|---|---|---|---|
+| mp3 ours      | 1.32/1.39 | 0.61-1.39 | 6.3%  |
+| mp3 gristmill | 1.36/1.50 | 0.67-1.50 | 11.9% |
+| ccd ours      | 1.60/1.73 | 0.60-1.09 | 39.9% |
+| ccd gristmill | 1.87/2.02 | 0.67-0.99 | 44.6% |
+| ccsd ours     | 1.86/2.03 | 0.68-1.47 | 56.9% |
+| ccsd gristmill| 2.83/3.07 | 0.86-1.14 | 57.4% |
+| adc2 ours     | 1.59/1.76 | 1.04-1.50 | 88.9% |
+| adc2 gristmill| 1.59/1.76 | 0.99-1.64 | 88.7% |
+
+Findings:
+1. The idle-thread tail is real and BIG at t16: weak-scaling ops are a
+   minority of t1 wall (ccd 22.6%, ccsd ~36%, adc2 69.8%) but their
+   share grows at 16 threads (39.9/56.9/88.9%) — they are what the
+   machine spends t16 time on. adc2's t16 wall loss is lincomb-
+   dominated (lincomb = 70% of adc2's t1 wall). Mechanism of the seed
+   confirmed.
+2. Trap (2) confirmed numerically: naive equal-split overlap LOSES vs
+   serial-16 (ramp/equal 0.60-0.70 on mp3/ccd/ccsd) — diluting a
+   saturating GEMM's quota lengthens the critical path. CP-protective
+   cpfill is >=~1.0 everywhere (mp3 ramp/cpfill 0.98 is the only
+   exception).
+3. Outcomes are CURVE-DOMINATED: cpfill overlap wins are adc2 1.04
+   (ramp) vs 1.50 (frontier); ccd 1.02 vs 1.09; mp3 0.98 vs 1.03. With
+   only t1/t16 calibration records the time_i(k) shape is unresolved —
+   Stage B needs calibration at intermediate thread counts (4, 8) before
+   its measured-vs-predicted numbers can be trusted (a mainline-owned
+   timing action; flagged).
+4. Greedy realizes only part of the LB ceiling (ccsd gristmill: LB
+   3.07, greedy best 1.14) — the gap is the proper-scheduler question
+   Stage B's CP-SAT answers.
+5. adc2 SIDEBAR (C-014): ours vs gristmill DAGs are width-identical
+   (W/CP 4.96 both, near-identical class decomposition); makespan
+   comparisons are mixed within ~9% (equal policies favor gristmill
+   1.64/1.20 vs 1.49/1.18; cpfill favors ours 1.50/1.04 vs 1.40/0.99).
+   NEGATIVE: the makespan metric does NOT break the adc2 FLOP tie.
+6. Peak memory under the parallel schedule stays non-binding at (16,64)
+   (+0-18% vs serial peak; worst: gristmill ccsd 266->312 MB).
+
+Stage A complete. Stage B (CP-SAT RCPSP over fixed emitted DAGs) is
+unblocked by the user decision in CLASSES.md (OR-Tools approved, pinned
+venv), but its go/no-go readout requires the intermediate-thread
+calibration flagged in finding 3.
+
 ## MPn ring-diagram scaling sweep (2026-11-09)
 
 New generator: gen_mpn.py — order-n ring diagrams (n antisymmetric rank-4
