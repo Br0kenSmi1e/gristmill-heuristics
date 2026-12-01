@@ -394,6 +394,74 @@ Held-out scoreboard (flop ratio / wall-ratio model):
 
 B-009 (latent duplicate family-ctx entries) fixed alongside.
 
+## C-019 Stage C: BSP joint encoding in the ILP (2026-12-01)
+
+Implementation (proto.py): solve_global refactored into build_global +
+finish_solve (shared by the serial and BSP solves — battery confirms
+identical serial numbers, trials/20261201-174820.jsonl); new
+solve_global_bsp / solve_problem_bsp. Same decision variables as the
+serial ILP; per-choice quota copies ({1,2,4,8,12,16}) with
+duration(op,q) build-time constants from the Stage A curves. Static
+levels: per-cover-choice level = 1 + max depth over the cover's own
+blocks (sound, choice-independent). Multi-atom covers are expanded
+into their dp2-optimal BINARY-TREE steps with intra-tree stage levels
+— emission realizes binary trees, and modeling a cover as one op of
+total-tree duration was the first falsifiability failure (measured 46%
+gap on ccd before the fix). Rows: D_l >= duration per op; D_l >=
+thread-work/P per level; concurrent-demand knapsack (sum quota <= 16
+per level — the soundness row; without it the linear work bound
+admitted 19-thread mixes at cap 16, verified on mp3);
+permute-presence indicators (p >= chosen - sum cluster w); final
+lincomb duration = sum of present-contrib add-units at the lincomb
+class k*; optional Axis-1 FLOP cap row cf <= cap (user decision (a)).
+Objective = sum_l D_l. Post-pass reference: sched_cpsat.solve_bsp
+(exact BSP-optimal on a fixed DAG) and the unrestricted CP-SAT.
+
+VERDICTS (surrogate = ILP objective vs true makespan of its own
+emitted DAG, CP-SAT post-pass; every emitted structure oracle-verified
+truthmill+oracle@(3,5); cap 1.05x feasible (status 0) on all four —
+the known-feasible-point check the user decision demanded):
+
+| problem/curve | surrogate | true (CP-SAT / BSP) | gap |
+|---|---|---|---|
+| mp3 ramp     | 0.03156 | 0.03157 / 0.03157 | EXACT (0.03%) |
+| mp3 frontier | 0.02494 | 0.02496 / 0.02496 | EXACT (0.03%) |
+| adc2 ramp    | 0.01547 | 0.01314 / 0.01373 | 13-18% |
+| adc2 frontier| 0.01124 | 0.01065 / 0.01095 | 3-6% |
+| ccd ramp     | 0.07980 | 0.06096 / 0.06402 | 24-31% |
+| ccd frontier | 0.06590 | 0.04683 / 0.05498 | 20-29% |
+| ccsd ramp    | 0.25589 | 0.09595 / 0.10998 | 133-167% |
+| ccsd frontier| 0.18718 | 0.09200 / 0.12684 | 48-103% |
+
+Encoding-correctness test (design falsifiability): PASS at mp3 scale
+(exact); adc2 close; ccd sound-but-lossy (20-31%); ccsd fails as a
+predictor (40-167%), exactly the regime the design predicted ("exact
+solvability expected only at mp3/ccd scale"). Root causes, all
+measured: (1) the discrete-quota concurrent-demand knapsack forbids
+the sequential thread reuse that cumulative packing allows (dominant
+at dense levels — a big GEMM capped at q8 by co-resident q1 ops where
+CP-SAT interleaves); (2) upper-bound levels for indicator/S/combine/
+final ops; (3) the tree-step expansion above (fixed mid-stage).
+
+STRUCTURE DECISIONS: on mp3/ccd/adc2 the joint objective produces the
+same structure family as the serial objective (true makespans equal
+the serial-objective DAGs': e.g. ccd true 0.0610/0.0468 ramp/frontier,
+mmp3 0.0316/0.0250), oracle-verified, flops within cap (mp3 0.657,
+ccd 0.992, adc2 1.000). ccsd MISRANKS: the joint objective's flops
+0.9973/1.0044 (within cap but above the serial 0.9348) and its true
+makespan 0.0960/0.0920 is WORSE than the serial structure's
+0.0855/0.0680 — the lossy surrogate is not structure-uniform at ccsd
+scale, so it can pick worse structures under the true metric. This is
+the motivation for the scaling path.
+
+BENDERS DEMO (bsp_benders.py — master = BSP-ILP, subproblem = CP-SAT
+true makespan, no-good cuts): no-good cuts are INSUFFICIENT — the
+master returns equivalent-cost symmetric alternatives (ccd rounds 1-3
+return identical surrogate+true; mp3 round 1 found a different
+structure with same true makespan). Proper logic-based Benders needs
+VALUE cuts from the subproblem bound, not no-goods. Measured, recorded
+as the remedy requirement.
+
 ## C-019 Stage B: CP-SAT RCPSP over fixed emitted DAGs (2026-12-01)
 
 Tool: sched_cpsat.py (OR-Tools CP-SAT, pinned ortools==9.15.6755, branch

@@ -107,19 +107,32 @@ landed classes.
     dispatch + load); verdicts are model-internal. Memory not binding
     at (16,64) (+0-30% peak); capped solve solver-expensive at ccsd
     scale (recorded limitation). Full table in NOTES.md.
-  - **Stage C — joint encoding** (the research): level-synchronized
-    (BSP) integer encoding INSIDE the existing ILP: schedule the choice
-    variables (y/z/r/h × level × quota copies; duration(i,q) is a
-    build-time constant per choice, so separability is preserved);
-    C_max = Σ_level D_ℓ linear objective replacing the sum; big-M
-    conditional precedence; per-level thread-knapsack and live-bytes
-    rows. Exact solvability expected only at mp3/ccd scale — that IS
-    the encoding-correctness test (design-doc falsifiability pattern).
-    Scaling path: logic-based Benders (ILP master proposes structure,
-    CP-SAT subproblem prices true makespan, cuts feed back) — keeps
-    jointness without a monolithic MIP. ANTI-ENCODING: full disjunctive
-    MIP (z_ij O(n²) binaries, big-M) — known-weak relaxations; a
-    negative there indicts the solver, not the idea.
+  - **Stage C — joint encoding [DONE 2026-12-01: PARTIAL — encoding
+    built, correctness test mp3 EXACT, ccd lossy, ccsd fails as
+    predictor; remedy = value-cut Benders]** (the research): the BSP
+    level-synchronized encoding is implemented in proto.py
+    (solve_problem_bsp): same decision vars, per-choice quota copies
+    with build-time durations, per-cover static levels, dp2 binary-tree
+    step expansion for multi-atom covers, concurrent-demand knapsack
+    (soundness), permute-presence indicators, optional Axis-1 FLOP cap
+    row (re-verified feasible at 1.05x on all four, status 0 — the
+    user-decision caveat satisfied on sym paths). Objective = sum D_l
+    (makespan surrogate). Surrogate vs true makespan of its own
+    emitted DAG (all oracle-verified): mp3 EXACT (0.03156 vs 0.03157
+    ramp, 0.02494 vs 0.02496 frontier — the encoding-correctness test
+    passes at mp3 scale); adc2 3-18%; ccd 20-31% sound pessimism;
+    ccsd 40-167% (fails as predictor, as the design expected). Root
+    causes measured: concurrent-demand row forbids cumulative
+    sequential reuse (dominant), upper-bound indicator levels,
+    multi-atom tree modeling (fixed mid-stage). Structure decisions:
+    mp3/ccd/adc2 pick the serial-objective structure family (true
+    makespans equal, oracle-verified, flop-capped); ccsd MISRANKS
+    (picks worse true makespan than serial structure — the lossy
+    surrogate is not structure-uniform at scale). Benders demo
+    (bsp_benders.py): no-good cuts are insufficient (symmetric
+    alternatives, measured); proper logic-based Benders needs VALUE
+    cuts from the CP-SAT bound. Full verdict table in NOTES.md.
+    ANTI-ENCODING avoided: no full disjunctive MIP was built.
   - **Stage D — executor** (mainline, OUT OF SCOPE here): concurrent
     step execution with per-op thread quotas needs harness/tenferro
     changes — a mainline-owner decision, deferred until Stage B/C

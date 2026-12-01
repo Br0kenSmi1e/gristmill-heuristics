@@ -1,0 +1,1 @@
+[{"round": 0, "surrogate": 0.06589869058040927, "true": 0.046834, "true_bsp": 0.054982, "flops": 16493121537.0, "oracle": true, "status": 0}, {"round": 1, "surrogate": 0.06589869058040926, "true": 0.046834, "true_bsp": 0.054982, "flops": 16493121536.999989, "oracle": true, "status": 0}]

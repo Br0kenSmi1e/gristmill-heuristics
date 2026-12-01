@@ -58,6 +58,75 @@ QUOTAS = [1, 2, 4, 8, 12, 16]
 SCALE = 1_000_000   # seconds -> microseconds (CP-SAT is integer)
 
 
+def static_levels(n, deps):
+    """Level assignment: longest-chain depth over the dependency DAG.
+    Level-0 ops depend on nothing; level of i = 1 + max level of deps.
+    This is the BSP layering the Stage C encoding uses (levels are
+    choice-independent: all candidate covers of an item reference strict
+    sub-blocks, so item-DAG depth is a static upper bound)."""
+    lvl = [0] * n
+    for i in range(n):
+        lvl[i] = 1 + max((lvl[d] for d in deps[i]), default=-1)
+    return lvl, max(lvl) + 1 if n else 0
+
+
+def solve_bsp(n, deps, succ, out_b, t1, s16, kst, curve, timelimit_s):
+    """Exact BSP-optimal makespan: ops are confined to their level window
+    (start >= prefix(ell), end <= prefix(ell+1)); levels execute
+    sequentially. Measures the BSP restriction cost vs unrestricted
+    CP-SAT. Same quota/cumulative machinery as solve_rcpsp."""
+    lvl, L = static_levels(n, deps)
+    dur = {}
+    Q = []
+    for i in range(n):
+        qi = [1] if kst[i] == 1 else QUOTAS
+        Q.append(qi)
+        for q in qi:
+            dur[(i, q)] = max(1, int(round(
+                curve_time(t1[i], s16[i], q, curve) * SCALE)))
+    horizon = sum(max(dur[(i, q)] for q in Q[i]) for i in range(n))
+
+    model = cp_model.CpModel()
+    prefix = [model.new_int_var(0, horizon, f"D{l}") for l in range(L)]
+    D = [model.new_int_var(0, horizon, f"Dd{l}") for l in range(L)]
+    for l in range(L):
+        model.add(prefix[l] == sum(D[:l]))
+    start = [model.new_int_var(0, horizon, f"s{i}") for i in range(n)]
+    endv = [model.new_int_var(0, horizon, f"e{i}") for i in range(n)]
+    tivs, tdem = [], []
+    for i in range(n):
+        pres_i = []
+        for q in Q[i]:
+            x = model.new_bool_var(f"x_{i}_{q}")
+            iv = model.new_optional_interval_var(
+                start[i], dur[(i, q)], start[i] + dur[(i, q)], x,
+                f"iv_{i}_{q}")
+            pres_i.append(x)
+            tivs.append(iv)
+            tdem.append(q)
+        model.add_exactly_one(pres_i)
+        model.add(endv[i] == start[i] +
+                  sum(x * dur[(i, q)] for x, q in
+                      zip(pres_i, Q[i])))
+        # confine to level window
+        model.add(start[i] >= prefix[lvl[i]])
+        model.add(endv[i] <= prefix[lvl[i]] + D[lvl[i]])
+    C = model.new_int_var(0, horizon, "C")
+    model.add_max_equality(C, endv)
+    model.minimize(C)
+    model.add_cumulative(tivs, tdem, P)
+
+    solver = cp_model.CpSolver()
+    solver.parameters.max_time_in_seconds = timelimit_s
+    solver.parameters.num_workers = 4
+    st = solver.solve(model)
+    res = {"status": str(st)}
+    if st in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+        res["makespan_s"] = solver.value(C) / SCALE
+        res["bound"] = solver.best_objective_bound / SCALE
+    return res
+
+
 def parse_dag(problem, cand, ext):
     steps = cand["values"]
     n = len(steps)
@@ -240,6 +309,10 @@ def main():
         checks["S2_LB_le_M_le_greedy"] = (LB - tol <= M <=
                                           greedy_min + tol)
     win = W16 / M if M else 0.0
+    # BSP restriction cost: exact BSP-optimal makespan on the same DAG
+    bsp = solve_bsp(n, deps, succ, out_b, t1, s16, kst, curve,
+                    min(timelimit, 60))
+    M_bsp = bsp.get("makespan_s")
     rec = {"problem": os.path.basename(prob_path),
            "candidate": os.path.basename(cand_path),
            "curve": curve, "memcap": memcap_mode,
@@ -248,6 +321,9 @@ def main():
            "cpsat_bound_s": res.get("bound"),
            "cpsat_status": res["status"],
            "overlap_win_vs_serial16": win,
+           "bsp_makespan_s": M_bsp,
+           "bsp_win_vs_serial16": W16 / M_bsp if M_bsp else 0.0,
+           "bsp_status": bsp["status"],
            "greedy_min_s": greedy_min,
            "checks": checks,
            "peak_mem_intermediate_mb":
@@ -265,6 +341,9 @@ def main():
           f"{M if M is not None else float('nan'):.4f}s "
           f"(bound {res.get('bound', 0):.4f}s), LB {LB:.4f}s")
     print(f"  overlap win vs serial-16: {win:.3f}x")
+    print(f"  BSP makespan {M_bsp if M_bsp is not None else float('nan'):.4f}s"
+          f" (win {W16/M_bsp:.3f}x, status {bsp['status']})" if M_bsp else
+          f"  BSP: {bsp['status']}")
     print(f"  peak intermediate mem {rec['peak_mem_intermediate_mb']:.1f} MB"
           f" (+ resident {resident/2**20:.1f} MB)")
     t = rec["tail"]

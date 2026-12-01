@@ -660,13 +660,9 @@ def orbit_clusters(items):
     return clusters
 
 
-def solve_problem(problem, ext, time_limit=300, sums=True, group=True,
-                  partial_keep=True):
-    # reps with non-identity perm members may not join partial-keep families
-    # (the S-sum bookkeeping across shifted keep sets is unsound there)
-    """One joint ILP over ALL outputs: cross-output sharing via a shared
-    universe; term permutation orbits collapsed (representative solved once,
-    members ride as free permutes). Returns (obj, stats)."""
+def build_problem(problem, ext, group=True):
+    """Parse + group + C-018 cancellation + rep metadata (shared prefix
+    of the solve_problem* family). Returns the context dict."""
     all_terms = []
     owner = []
     per_out = []
@@ -731,23 +727,59 @@ def solve_problem(problem, ext, time_limit=300, sums=True, group=True,
             rep_pout[base + k] = (pod["ov"], p_out)
             rep_orbit[base + k] = orbit_signature(
                 pod["terms"], members, pod["perms"], pod["tsigns"])
-    res = solve_global(all_terms, ext, time_limit, sums,
-                       partial_keep=partial_keep, rep_meta=rep_meta,
-                       rep_pout=rep_pout, rep_orbit=rep_orbit)
+    return {"all_terms": all_terms, "per_out": per_out,
+            "rep_meta": rep_meta, "rep_pout": rep_pout,
+            "rep_orbit": rep_orbit}
+
+
+def _pack(bp, res):
+    (obj, sol, U, stats), _ = res
+    return {"obj": obj, "sol": sol, "U": U,
+            "all_terms": bp["all_terms"], "per_out": bp["per_out"],
+            "stats": stats}
+
+
+def solve_problem(problem, ext, time_limit=300, sums=True, group=True,
+                  partial_keep=True):
+    """One joint ILP over ALL outputs: cross-output sharing via a shared
+    universe; term permutation orbits collapsed (representative solved once,
+    members ride as free permutes). Serial-sum wall objective."""
+    bp = build_problem(problem, ext, group)
+    res = solve_global(bp["all_terms"], ext, time_limit, sums,
+                       partial_keep=partial_keep,
+                       rep_meta=bp["rep_meta"], rep_pout=bp["rep_pout"],
+                       rep_orbit=bp["rep_orbit"])
     if res[0] is None:
         return None
-    (obj, sol, U, stats), _ = res
-    return {"obj": obj, "sol": sol, "U": U, "all_terms": all_terms,
-            "per_out": per_out, "stats": stats}\
-        if True else None
+    return _pack(bp, res)
 
 
-def solve_global(terms, ext, time_limit=300, sums=True,
+def solve_problem_bsp(problem, ext, time_limit=300, sums=True,
+                      group=True, partial_keep=True, curve="ramp",
+                      cap=None, cuts=None):
+    """Stage-C BSP makespan objective (C_max = sum D_l), same decision
+    space as solve_problem; optional Axis-1 FLOP cap row and Benders
+    no-good cuts."""
+    bp = build_problem(problem, ext, group)
+    res = solve_global_bsp(bp["all_terms"], ext, time_limit, sums,
+                           partial_keep=partial_keep,
+                           rep_meta=bp["rep_meta"],
+                           rep_pout=bp["rep_pout"],
+                           rep_orbit=bp["rep_orbit"], curve=curve,
+                           cap=cap, cuts=cuts)
+    if res[0] is None:
+        return None
+    return _pack(bp, res)
+
+
+def build_global(terms, ext, sums=True,
                  partial_keep=True, rep_meta=None, rep_pout=None,
                  rep_orbit=None):
-    """Exact multi-level sharing ILP for one definition, plus bounded
+    """Exact multi-level sharing model for one definition, plus bounded
     sum-intermediate candidates (factor-out groups over rest families).
-    Returns (obj, stats) — cost only, no emission."""
+    Returns the full model context (var tables, costs, rows) WITHOUT
+    solving, so multiple objectives can consume it (solve_global serial
+    wall; solve_global_bsp the Stage-C BSP makespan encoding)."""
     t0 = time_mod.time()
     U, term_blocks, term_entries = build_universe(terms)
 
@@ -849,6 +881,8 @@ def solve_global(terms, ext, time_limit=300, sums=True,
     # precompute per-(family, member) rest cost and per-sigma add cost
     rcost_rt = {}    # (gamma, t) -> dp(rest) + one add
     comb_cost = {}   # gamma -> combine + S-add + standalone-member cost
+    comb_detail = {} # gamma -> [(ov, p_add, rank_add, n_add_units,
+                     #          pcomb, rank_comb, has_cfrest)] (BSP)
 
     # rests may themselves use materialized product intermediates: each
     # (family, member) gets rest-cover choices, exactly like terms
@@ -886,6 +920,7 @@ def solve_global(terms, ext, time_limit=300, sums=True,
         # per-output S add + combine costs; only identity-perm members
         # ride in the S-sum (non-identity are standalone, B-006 fix 2)
         comb_cost[gamma] = (0.0, 0)   # (wall, flop)
+        comb_detail[gamma] = []       # per-output op accounting (BSP)
         by_out = {}
         for tt, _, _, _ in ctx:
             by_out.setdefault(rep_owner.get(tt), []).append(tt)
@@ -916,6 +951,9 @@ def solve_global(terms, ext, time_limit=300, sums=True,
                         1 for _lt, pi in meta["members"][1:]
                         if all(p == q for p, q in enumerate(pi)))
             n_add_units = max(0, n_memb - 1)
+            comb_detail[gamma].append(
+                (ov, p_add, rank_add, n_add_units, pcomb, rank_comb,
+                 bool(cf_rest)))
             if os.environ.get("JS_DEBUG"):
                 print(f"[comb] gamma={str(gamma)[:60]} p_add={p_add} "
                   f"pcomb={pcomb} n_memb={n_memb} cf_rest={len(cf_rest)} "
@@ -988,7 +1026,8 @@ def solve_global(terms, ext, time_limit=300, sums=True,
                 saving_wall = (len(ks) - 1) * len(sig) * \
                     wallmodel.wall_add_unit(p_out_of[ov], rank_ov,
                                             wall_rates())
-                clusters.append((ks, saving, saving_wall))
+                clusters.append((ks, saving, saving_wall, ov, sig,
+                                 p_out_of[ov], rank_ov))
 
     # ---- ILP
     x_idx = {s: i for i, s in enumerate(cand)}
@@ -1095,7 +1134,8 @@ def solve_global(terms, ext, time_limit=300, sums=True,
     # C-012/C-016 sum-orbit clusters: if every item of a cluster is
     # chosen (reps z-covered, families chosen), the final lincomb merges
     # the orbit over one pre-sum, saving (k-1)*m adds of the output size.
-    for ci, (_items, saving, saving_wall) in enumerate(clusters):
+    for ci, (_items, saving, saving_wall, *_meta) in \
+            enumerate(clusters):
         c[w0 + ci] = -saving_wall
         cf[w0 + ci] = -saving
 
@@ -1153,7 +1193,7 @@ def solve_global(terms, ext, time_limit=300, sums=True,
             rows.append(row); lb.append(-np.inf); ub.append(0.0)
 
     # w_C <= (item chosen): z-sum per rep, h per family
-    for ci, (cl_items, _saving, _sw) in enumerate(clusters):
+    for ci, (cl_items, _saving, _sw, *_meta) in enumerate(clusters):
         for kind, idx in cl_items:
             row = lil_matrix((1, n))
             row[0, w0 + ci] = 1.0
@@ -1165,32 +1205,39 @@ def solve_global(terms, ext, time_limit=300, sums=True,
                 row[0, h0 + h_idx[idx]] = -1.0
             rows.append(row); lb.append(-np.inf); ub.append(0.0)
 
-    # NOTE (task decision, recorded in NOTES.md): an Axis-1 FLOP cap row
-    # (F-018 architecture) was implemented, then REMOVED by user decision
-    # after capped ccd-nosym proved infeasible (a cf accounting gap on the
-    # nosym path made the cap unsatisfiable despite a known 1.016x feasible
-    # point). Consequence, measured and recorded: the uncapped wall
-    # objective drifts flop-heavy where wall time prefers it (ccd-nosym
-    # uncapped optimum = 1.38x baseline FLOPs). Emitted flop ratios are
-    # reported per run and visible on the scoreboard; the wall-time
-    # benchmarks are the acceptance measurement.
-    from scipy.sparse import vstack
-    A = vstack(rows).tocsr()
-    t_build = time_mod.time() - t0
-    res = milp(c=c, constraints=LinearConstraint(A, lb, ub),
-               integrality=np.ones(n), bounds=Bounds(np.zeros(n), np.ones(n)),
-               options={"time_limit": time_limit})
-    stats = {"U": len(U), "candidates": len(cand), "vars": n,
-             "constraints": A.shape[0], "build_s": t_build,
-             "families": nh, "sigmas": ns, "status": res.status,
-             "mip_gap": getattr(res, "mip_gap", None),
-             "flop_cap": None}
+    ctx = dict(c=c, cf=cf, rows=rows, lb=lb, ub=ub, n=n, nx=nx, ny=ny,
+               nz=nz, nh=nh, ns=ns, nr=nr, nw=nw, h0=h0, s0=s0, r0=r0,
+               w0=w0, h_idx=h_idx, s_idx=s_idx, r_idx=r_idx, r_cov=r_cov,
+               cand=cand, yvars=yvars, zvars=zvars, hvars=hvars,
+               svars=svars, rvars=rvars, clusters=clusters,
+               fam_ctx=fam_ctx, fam_sig=fam_sig, U=U, forms=forms,
+               tchoices=tchoices, rchoices=rchoices, sub_of=sub_of,
+               candset=candset, fams=fams, fam_sigma=fam_sigma,
+               comb_cost=comb_cost, comb_detail=comb_detail, terms=terms,
+               ext=ext, rep_meta=rep_meta, rep_pout=rep_pout,
+               rep_orbit=rep_orbit, x_idx=x_idx, t0=t0)
+    return ctx
 
-    if res.x is None:
-        return None, stats
-    xs = res.x
+
+def finish_solve(ctx, xs, fun, status, mip_gap, t_build, extra_stats=None):
+    """Shared post-solve packing for the global arm: stats + chosen +
+    sol dict (identical structure for every objective)."""
+    cand, yvars, zvars = ctx["cand"], ctx["yvars"], ctx["zvars"]
+    hvars, rvars, clusters = ctx["hvars"], ctx["rvars"], ctx["clusters"]
+    c, cf = ctx["c"], ctx["cf"]
+    nx, ny, nh, ns, nr, nw = (ctx["nx"], ctx["ny"], ctx["nh"], ctx["ns"],
+                              ctx["nr"], ctx["nw"])
+    h0, r0, w0 = ctx["h0"], ctx["r0"], ctx["w0"]
+    U, fam_ctx, fam_sig = ctx["U"], ctx["fam_ctx"], ctx["fam_sig"]
+    r_cov = ctx["r_cov"]
+    stats = {"U": len(U), "candidates": len(cand), "vars": ctx["n"],
+             "constraints": len(ctx["rows"]), "build_s": t_build,
+             "families": nh, "sigmas": ns, "status": status,
+             "mip_gap": mip_gap, "flop_cap": None}
+    if extra_stats:
+        stats.update(extra_stats)
     stats["flops_at_solution"] = float(cf @ xs)
-    stats["objective_wall_s"] = float(res.fun)
+    stats["objective_wall_s"] = float(fun)
     # diagnostic payload for the wall self-check (diag_wall.py): chosen
     # vars with their (wall, flop) costs
     stats["chosen"] = {
@@ -1220,7 +1267,544 @@ def solve_global(terms, ext, time_limit=300, sums=True,
         "r": {rvars[j]: r_cov[(rvars[j][0], rvars[j][1])][rvars[j][2]][0]
               for j in range(nr) if xs[r0 + j] > 0.5},
     }
-    return (res.fun, sol, U, stats), stats
+    return (fun, sol, U, stats), stats
+
+
+def solve_global(terms, ext, time_limit=300, sums=True,
+                 partial_keep=True, rep_meta=None, rep_pout=None,
+                 rep_orbit=None):
+    """Exact multi-level sharing ILP, serial-sum wall objective.
+    Returns ((obj, sol, U, stats), stats)."""
+    ctx = build_global(terms, ext, sums, partial_keep, rep_meta,
+                       rep_pout, rep_orbit)
+    from scipy.sparse import vstack
+    A = vstack(ctx["rows"]).tocsr()
+    t_build = time_mod.time() - ctx["t0"]
+    res = milp(c=ctx["c"], constraints=LinearConstraint(A, ctx["lb"],
+                                                      ctx["ub"]),
+               integrality=np.ones(ctx["n"]),
+               bounds=Bounds(np.zeros(ctx["n"]), np.ones(ctx["n"])),
+               options={"time_limit": time_limit})
+    if res.x is None:
+        stats = {"status": res.status, "build_s": t_build,
+                 "vars": ctx["n"], "constraints": A.shape[0]}
+        return None, stats
+    return finish_solve(ctx, res.x, res.fun, res.status,
+                        getattr(res, "mip_gap", None), t_build)
+
+
+# NOTE (task decision, recorded in NOTES.md): an Axis-1 FLOP cap row
+# (F-018 architecture) was implemented, then REMOVED by user decision
+# after capped ccd-nosym proved infeasible (a cf accounting gap on the
+# nosym path made the cap unsatisfiable despite a known 1.016x feasible
+# point). The cap is RESTORED as an option for the Stage-C BSP encoding
+# (user decision (a), 2026-11-10): makespan objective + cap <= 1.05x
+# baseline, verified feasible against the known sym solution before it
+# is trusted.
+
+
+# ------------------------------------------------- Stage C: BSP encoding
+
+BSP_QUOTAS = (1, 2, 4, 8, 12, 16)
+BSP_P = 16
+
+
+def bsp_throughput(s, q, curve):
+    """Stage A time_i(k) curves as throughput multipliers."""
+    if curve == "ramp":
+        return 1.0 + (s - 1.0) * (q - 1) / (BSP_P - 1)
+    return min(q, max(1.0, s))  # frontier
+
+
+def _cover_atoms(atom_sets, cover):
+    """Mirror cover_choices' atom assembly (blocks + uncovered singles)."""
+    used = frozenset().union(*(b[0] for b in cover)) if cover \
+        else frozenset()
+    atoms = [sorted(b[2]) for b in cover]
+    for i in range(len(atom_sets)):
+        if i not in used:
+            atoms.append(sorted(atom_sets[i]))
+    return atoms
+
+
+def solve_global_bsp(terms, ext, time_limit=300, sums=True,
+                     partial_keep=True, rep_meta=None, rep_pout=None,
+                     rep_orbit=None, curve="ramp", cap=None, cuts=None):
+    """Stage-C joint structure x scheduling encoding: the same cover/
+    family/rest decision variables as solve_global, but the objective is
+    the level-synchronized (BSP) makespan C_max = sum_level D_l.
+
+    Encoding (design: CLASSES.md C-019 Stage C):
+    - every op-generating choice var gets quota copies (BSP_QUOTAS);
+      duration(op, q) is a build-time constant from the Stage A curve
+      over per-op t1/t16 prices (wallmodel, Rates(1)/Rates(16)).
+    - static level assignment: item-DAG longest-chain depth (references
+      always point at strict sub-blocks, so depth is choice-independent
+      and sound); precedence is level separation, no big-M needed.
+    - D_l >= duration(op,q) for each present op in level l;
+      D_l >= (1/P) * sum thread-work of present ops in level l
+      (per-level thread knapsack).
+    - orbit permutes of unclustered items get presence indicators
+      p >= chosen - sum_cluster w (lower bound, so they are counted
+      exactly when the item is chosen but not clustered).
+    - final lincomb per output: duration = sum of present-contrib add
+      units (quota fixed at the lincomb class k*, its speedup is
+      uniform so the quota does not affect selection).
+    - optional Axis-1 FLOP cap row cf <= cap (user decision (a)).
+    Returns ((obj, sol, U, stats), stats) with obj = BSP makespan.
+    """
+    ctx = build_global(terms, ext, sums, partial_keep, rep_meta,
+                       rep_pout, rep_orbit)
+    t0 = ctx["t0"]
+    r1 = wallmodel.Rates(threads=1)
+    r16 = wallmodel.Rates(threads=16)
+    terms_l = ctx["terms"]
+    U, candset, cand = ctx["U"], ctx["candset"], ctx["cand"]
+    nx, ny, nz, nh, ns, nr, nw = (ctx["nx"], ctx["ny"], ctx["nz"],
+                                  ctx["nh"], ctx["ns"], ctx["nr"],
+                                  ctx["nw"])
+    n0 = ctx["n"]
+    h0, s0, r0, w0 = ctx["h0"], ctx["s0"], ctx["r0"], ctx["w0"]
+    rep_meta = rep_meta or {}
+    fam_ctx, fam_sig = ctx["fam_ctx"], ctx["fam_sig"]
+
+    def dp2r(atoms, out, dom, rates):
+        return wallmodel.dp_tree_wall(atoms, out, dom, ext, rates,
+                                      step_cost)[0]
+
+    def cover_tree_ops(atoms, out_labels, dom):
+        """Faithful per-step expansion of a cover choice: emission
+        realizes multi-atom covers as the dp2-optimal BINARY TREE of
+        dependent 2-input steps (shared tree), so the BSP model must
+        see one op per tree step, not one op of total-tree duration
+        (root cause of the ccd encoding pessimism — measured 46% gap
+        before the fix). Returns (max_stage, [(stage, t1, t16)]) with
+        stage = intra-tree depth from leaves (root = max_stage)."""
+        w, _f, tree, rl = wallmodel.dp_tree_wall(
+            atoms, out_labels, dom, ext, r1, step_cost)
+
+        def stage(node):
+            if isinstance(node, int):
+                return -1
+            return 1 + max(stage(node[0]), stage(node[1]))
+
+        def mask(node):
+            if isinstance(node, int):
+                return 1 << node
+            return mask(node[0]) | mask(node[1])
+
+        priced = []
+
+        def walk(node):
+            lt, rt = node
+            la = atoms[lt] if isinstance(lt, int) else walk(lt)
+            lb = atoms[rt] if isinstance(rt, int) else walk(rt)
+            out_l = list(rl(mask(node)))
+            st = stage(node)
+            t1 = wallmodel.einsum_wall([list(la), list(lb)], out_l,
+                                       dom, ext, r1,
+                                       layout="clean_assumed")
+            t16 = wallmodel.einsum_wall([list(la), list(lb)], out_l,
+                                        dom, ext, r16,
+                                        layout="clean_assumed")
+            priced.append((st, t1, t16))
+            return out_l
+
+        if isinstance(tree, int):
+            return 0, []   # single atom: no contraction step
+        walk(tree)
+        return max(s for s, _t1, _t16 in priced), priced
+
+    # ---- static levels over the candidate-sig DAG. Levels are
+    # PER-COVER-CHOICE (each choice references exactly the blocks in its
+    # own cover): sound and choice-independent, and much tighter than
+    # per-item upper bounds (max-over-possible-blocks inflated ccd's
+    # objective by 25% vs its own emitted DAG — measured).
+    depth = {}
+    for s in sorted(cand, key=lambda s: len(U[s]["cfactors"])):
+        blocks = [ss for _i, ss, _f, _r, _s2 in ctx["sub_of"][s]
+                  if ss in candset]
+        depth[s] = 1 + max((depth[b] for b in blocks), default=-1)
+    def cover_lvl(cover):
+        return 1 + max((depth[b[1]] for b in cover), default=-1)
+
+    # ---- op inventory: (level, t1, t16, presence var index); levels
+    # are assigned in the loops below (tree-stage aware).
+    ops = []
+    op_kind = []
+    Lcomb = {}
+    y_root_lvl = {}
+    for j, (ys, cover, w, _f) in enumerate(ctx["yvars"]):
+        rec = U[ys]
+        atoms = _cover_atoms([set(ls) for _, ls in rec["cfactors"]],
+                             cover)
+        max_st, steps_p = cover_tree_ops(atoms, list(rec["cfree"]),
+                                         rec["cdom"])
+        base = cover_lvl(cover)
+        for st, t1s, t16s in steps_p:
+            ops.append((base + st, t1s, t16s, nx + j))
+            op_kind.append(f"y:{str(ys)[:24]}")
+        y_root_lvl[ys] = max(y_root_lvl.get(ys, -1), base + max_st)
+    z_lvl = []
+    for j, (zt, cover, w, _f) in enumerate(ctx["zvars"]):
+        term = terms_l[zt]
+        atoms = _cover_atoms([set(ls) for _, ls in term["factors"]],
+                             cover)
+        max_st, steps_p = cover_tree_ops(atoms,
+                                         list(range(term["rank"])),
+                                         term["dom"])
+        base = cover_lvl(cover)
+        for st, t1s, t16s in steps_p:
+            ops.append((base + st, t1s, t16s, nx + ny + j))
+            op_kind.append(f"z:{zt}")
+        z_lvl.append(base + max_st)
+    z_lvl_max = {}
+    for j, (zt, _c, _w, _f) in enumerate(ctx["zvars"]):
+        z_lvl_max[zt] = max(z_lvl_max.get(zt, -1), z_lvl[j])
+    # rest factor sets (mirror the rchoices construction)
+    rest_of = {}
+    for gamma, ctxf in fam_ctx.items():
+        for (tt, idxs, _, _) in ctxf:
+            term = terms_l[tt]
+            k = len(term["factors"])
+            rest = [term["factors"][i] for i in range(k)
+                    if i not in idxs]
+            rest_labels = {l for _, ls in rest for l in ls}
+            keep = sorted({l for _, ls in
+                           [term["factors"][i] for i in sorted(idxs)]
+                           for l in ls} & rest_labels) + \
+                sorted(p for p in range(term["rank"])
+                       if p in rest_labels)
+            rest_of[(gamma, tt)] = (rest, keep)
+    r_lvl = []
+    r_lvl_max = {}
+    for j, (g, t, ci) in enumerate(ctx["rvars"]):
+        cover, w, _f = ctx["r_cov"][(g, t)][ci]
+        rest, keep = rest_of[(g, t)]
+        term = terms_l[t]
+        atoms = _cover_atoms([set(ls) for _, ls in rest], cover)
+        max_st, steps_p = cover_tree_ops(atoms, keep, term["dom"])
+        base = cover_lvl(cover)
+        for st, t1s, t16s in steps_p:
+            ops.append((base + st, t1s, t16s, r0 + j))
+            op_kind.append(f"r:{str(g)[:14]},{t}")
+        r_lvl.append(base + max_st)
+        r_lvl_max[(g, t)] = max(r_lvl_max.get((g, t), -1),
+                                base + max_st)
+    for gi, g in enumerate(ctx["hvars"]):
+        v = h0 + gi
+        gsig = g[0]
+        for (ov, p_add, rank_add, n_add, pcomb, rank_comb, has_cfrest) \
+                in ctx["comb_detail"][g]:
+            ls = 1 + max((r_lvl_max[(g, tt)] for tt, _, _, _ in
+                          fam_ctx[g] if ctx["rep_pout"][tt][0] == ov),
+                         default=-1)
+            t1a = wallmodel.wall_add_unit(p_add, rank_add, r1) \
+                * max(1, n_add)
+            t16a = wallmodel.wall_add_unit(p_add, rank_add, r16) \
+                * max(1, n_add)
+            ops.append((ls, t1a, t16a, v))
+            op_kind.append(f"S:{str(g)[:20]}")
+            dc = y_root_lvl.get(gsig, -1)
+            lc = 1 + max(ls, dc)
+            if has_cfrest:
+                t1c, t16c = 2.0 * pcomb / r1.r_gemm, \
+                    2.0 * pcomb / r16.r_gemm
+            else:
+                t1c, t16c = 3.0 * pcomb * 8.0 / r1.bw_mul, \
+                    3.0 * pcomb * 8.0 / r16.bw_mul
+            ops.append((lc, t1c, t16c, v))
+            op_kind.append(f"comb:{str(g)[:20]}")
+            Lcomb[(g, ov)] = lc
+        # non-identity members of non-consistent families: standalone
+        # plain evals (presence h, base level 0 — raw tensors only)
+        if fam_sig.get(g) is None:
+            for tt, _, _, _ in fam_ctx[g]:
+                meta = rep_meta.get(tt)
+                if not meta:
+                    continue
+                for _lt, pi in meta["members"][1:]:
+                    if all(p == q for p, q in enumerate(pi)):
+                        continue
+                    term = terms_l[tt]
+                    atoms = [list(ls) for _, ls in term["factors"]]
+                    max_st, steps_p = cover_tree_ops(
+                        atoms, list(range(term["rank"])), term["dom"])
+                    for st, t1s, t16s in steps_p:
+                        ops.append((st, t1s, t16s, v))
+                        op_kind.append("plain_member")
+    # cluster pre-sum ops + cluster orbit permutes
+    item_level = {}   # ("w", ci, ov) -> level
+    for ci, (ks, saving, saving_wall, ov, sig, po, rank) in \
+            enumerate(ctx["clusters"]):
+        v = w0 + ci
+        levs = []
+        for kind, idx in ks:
+            levs.append(z_lvl_max[idx] if kind == "z"
+                        else Lcomb.get((idx, ov), 0))
+        lw = 1 + max(levs, default=-1)
+        t1s = wallmodel.wall_add_unit(po, rank, r1) * len(ks)
+        t16s = wallmodel.wall_add_unit(po, rank, r16) * len(ks)
+        ops.append((lw, t1s, t16s, v))
+        op_kind.append(f"wsum:{ci}")
+        item_level[("w", ci, ov)] = lw
+        for pi2, rho in sig:
+            t1p = wallmodel.permute_wall(po, rank, r1)
+            t16p = wallmodel.permute_wall(po, rank, r16)
+            ops.append((lw + 1, t1p, t16p, v))
+            op_kind.append(f"wperm:{ci}")
+
+    # ---- permute-presence indicators for unclustered items, and the
+    #      final-lincomb level per output
+    new_rows = []   # (kind, coeffs, lb, ub); kind in {"eq", "ineq"}
+    n_var = n0
+    # z items per output: (term idx, ov, sig, n_nonid, po, rank)
+    z_items = []
+    if rep_pout:
+        for t in range(len(terms_l)):
+            ov, po = rep_pout[t]
+            sig = (rep_orbit or {}).get(t, (None, None))[1]
+            rank = rep_meta.get(t, {}).get("rank", 0)
+            n_nonid = 0
+            meta = rep_meta.get(t)
+            if meta:
+                n_nonid = sum(1 for _lt, pi in meta["members"][1:]
+                              if not all(p == q for p, q in
+                                         enumerate(pi)))
+            z_items.append((t, ov, sig, n_nonid, po, rank))
+    # cluster membership per item key
+    cluster_of = {}
+    for ci, (ks, _sv, _sw, ov, sig, po, rank) in \
+            enumerate(ctx["clusters"]):
+        for kind, idx in ks:
+            cluster_of.setdefault((kind, idx), []).append(ci)
+
+    perm_inds = []   # (new_var, level, n_perms, po, rank)
+    for (t, ov, sig, n_nonid, po, rank) in z_items:
+        nperms = len(sig) if sig else n_nonid
+        if nperms == 0:
+            continue
+        pv = n_var
+        n_var += 1
+        lvl = z_lvl_max[t] + 1
+        perm_inds.append((pv, lvl, nperms, po, rank))
+        # p <= 1 - w_c per containing cluster:  p + w_c <= 1
+        for ci in cluster_of.get(("z", t), []):
+            new_rows.append(("ineq", {pv: 1.0, w0 + ci: 1.0}, None, 1.0))
+        # p >= zsum_t - sum w_c  <=>  zsum - p - sumw <= 0
+        coeffs = {pv: -1.0}
+        for j, (zt, _c, _w, _f) in enumerate(ctx["zvars"]):
+            if zt == t:
+                coeffs[nx + ny + j] = coeffs.get(nx + ny + j, 0.0) + 1.0
+        for ci in cluster_of.get(("z", t), []):
+            coeffs[w0 + ci] = coeffs.get(w0 + ci, 0.0) - 1.0
+        new_rows.append(("ineq", coeffs, None, 0.0))
+    # consistent-family orbit permutes (unclustered)
+    for gi, g in enumerate(ctx["hvars"]):
+        fsig = fam_sig.get(g)
+        if fsig is None:
+            continue
+        ovs = []
+        for tt, _, _, _ in fam_ctx[g]:
+            ov = ctx["rep_pout"][tt][0]
+            if ov not in ovs:
+                ovs.append(ov)
+        for ov in ovs:
+            po, rank = None, 0
+            for tt, _, _, _ in fam_ctx[g]:
+                if ctx["rep_pout"][tt][0] == ov:
+                    po = ctx["rep_pout"][tt][1]
+                    rank = rep_meta.get(tt, {}).get("rank", 0)
+                    break
+            pv = n_var
+            n_var += 1
+            lvl = Lcomb.get((g, ov), 0) + 1
+            perm_inds.append((pv, lvl, len(fsig), po, rank))
+            for ci in cluster_of.get(("h", g), []):
+                new_rows.append(("ineq", {pv: 1.0, w0 + ci: 1.0},
+                                 None, 1.0))
+            coeffs = {pv: -1.0, h0 + gi: 1.0}
+            for ci in cluster_of.get(("h", g), []):
+                coeffs[w0 + ci] = coeffs.get(w0 + ci, 0.0) - 1.0
+            new_rows.append(("ineq", coeffs, None, 0.0))
+    # permute ops for indicators (one op per perm)
+    for (pv, lvl, nperms, po, rank) in perm_inds:
+        for _ in range(nperms):
+            t1p = wallmodel.permute_wall(po, rank, r1)
+            t16p = wallmodel.permute_wall(po, rank, r16)
+            ops.append((lvl, t1p, t16p, pv))
+            op_kind.append(f"perm:{pv}")
+
+    # ---- final lincomb per output (duration = present-contrib units
+    #      at quota k* = 16, lincomb class; linear, see docstring)
+    Lmax = 0
+    final_lvl = {}
+    if rep_pout:
+        outs = sorted({ov for ov, _ in rep_pout.values()})
+    else:
+        outs = [None]
+    for ov in outs:
+        levs = []
+        for t, ov2, _sig, _n, _po, _r in z_items:
+            if ov2 == ov:
+                levs.append(z_lvl_max[t])
+        for (g, ov2), lc in Lcomb.items():
+            if ov2 == ov:
+                levs.append(lc)
+        for ci, (ks, _sv, _sw, ov2, _sig, _po, _r) in \
+                enumerate(ctx["clusters"]):
+            if ov2 == ov:
+                levs.append(item_level[("w", ci, ov2)] + 1)
+        lf = 1 + max(levs, default=-1)
+        final_lvl[ov] = lf
+        Lmax = max(Lmax, lf)
+    Lmax = max(Lmax, max((l for l, _t1, _t16, _v in ops), default=0))
+    nlev = Lmax + 1
+
+    # ---- assemble vars: qsel copies per op, D per level
+    op_qsel = []   # (list of (var, q, dur), level, presence var)
+    for (lvl, t1, t16, v) in ops:
+        s = t1 / t16 if t16 > 0 else 1.0
+        qs = [q for q in BSP_QUOTAS if q <= BSP_P] if s > 1.0 else [1]
+        qsel = []
+        for q in qs:
+            qsel.append((n_var, q, t1 / bsp_throughput(s, q, curve)))
+            n_var += 1
+        op_qsel.append((qsel, lvl, v))
+    D0 = n_var
+    n_var += nlev
+
+    # rows: qsel exactness + duration + level work
+    for (qsel, lvl, v) in op_qsel:
+        coeffs = {qv: 1.0 for qv, _q, _d in qsel}
+        coeffs[v] = -1.0
+        new_rows.append(("eq", coeffs, 0.0, 0.0))
+        # D_l >= sum d*qsel
+        coeffs = {D0 + lvl: 1.0}
+        for qv, _q, d in qsel:
+            coeffs[qv] = -d
+        new_rows.append(("ineq", coeffs, 0.0, None))
+    for lvl in range(nlev):
+        coeffs = {D0 + lvl: 1.0}
+        demand = {}
+        any_op = False
+        for (qsel, lvl2, _v) in op_qsel:
+            if lvl2 != lvl:
+                continue
+            any_op = True
+            for qv, q, d in qsel:
+                coeffs[qv] = coeffs.get(qv, 0.0) - q * d / BSP_P
+                demand[qv] = demand.get(qv, 0.0) + q
+        if any_op:
+            new_rows.append(("ineq", coeffs, 0.0, None))
+            # concurrent-demand knapsack: the ops of a level must fit
+            # the thread budget AT ONCE (concurrent-start); without
+            # this row the linear work/P bound is an UNSOUND relaxation
+            # (it admitted 19-thread mixes at cap 16 — verified on mp3)
+            new_rows.append(("ineq", demand, None, BSP_P))
+    # final lincomb rows: D_lf >= sum present * units (t16 at k*=16)
+    for ov, lf in final_lvl.items():
+        coeffs = {D0 + lf: 1.0}
+        for (t, ov2, sig, n_nonid, po, rank) in z_items:
+            if ov2 != ov:
+                continue
+            u16 = wallmodel.wall_add_unit(po, rank, r16)
+            cnt = (len(sig) if sig else n_nonid) + 1
+            for j, (zt, _c, _w, _f) in enumerate(ctx["zvars"]):
+                if zt == t:
+                    coeffs[nx + ny + j] = \
+                        coeffs.get(nx + ny + j, 0.0) - cnt * u16
+        for gi, g in enumerate(ctx["hvars"]):
+            fsig = fam_sig.get(g)
+            for tt, _, _, _ in fam_ctx[g]:
+                if ctx["rep_pout"][tt][0] != ov:
+                    continue
+                po = ctx["rep_pout"][tt][1]
+                rank = rep_meta.get(tt, {}).get("rank", 0)
+                u16 = wallmodel.wall_add_unit(po, rank, r16)
+                if fsig is not None:
+                    cnt = 1 + len(fsig)
+                else:
+                    cnt = 1
+                    meta = rep_meta.get(tt)
+                    if meta:
+                        cnt += sum(1 for _lt, pi in meta["members"][1:]
+                                   if not all(p == q for p, q in
+                                              enumerate(pi)))
+                coeffs[h0 + gi] = coeffs.get(h0 + gi, 0.0) - cnt * u16
+                break   # once per family per output
+        for ci, (ks, _sv, _sw, ov2, sig, po, rank) in \
+                enumerate(ctx["clusters"]):
+            if ov2 != ov:
+                continue
+            u16 = wallmodel.wall_add_unit(po, rank, r16)
+            cnt = (len(ks) - 1) * (len(sig) + 1)
+            coeffs[w0 + ci] = coeffs.get(w0 + ci, 0.0) + cnt * u16
+        new_rows.append(("ineq", coeffs, 0.0, None))
+    # Axis-1 cap row
+    if cap is not None:
+        coeffs = {j: ctx["cf"][j] for j in range(n0)}
+        new_rows.append(("ineq", coeffs, None, cap))
+    # Benders no-good cuts (Stage C scaling path): forbid exact
+    # previously-evaluated choice assignments
+    for S in (cuts or []):
+        coeffs = {i: 1.0 for i in S}
+        new_rows.append(("ineq", coeffs, None, len(S) - 1))
+
+    # ---- build the final matrices
+    from scipy.sparse import dok_matrix, vstack, csr_matrix, hstack
+    all_lb = list(ctx["lb"])
+    all_ub = list(ctx["ub"])
+    new_sparse = []
+    for _kind, coeffs, lo, hi in new_rows:
+        row = dok_matrix((1, n_var))
+        for j, vcoef in coeffs.items():
+            row[0, j] = vcoef
+        new_sparse.append(row.tocsr())
+        all_lb.append(-np.inf if lo is None else lo)
+        all_ub.append(np.inf if hi is None else hi)
+    A_base = vstack(list(ctx["rows"])).tocsr()
+    pad = csr_matrix((A_base.shape[0], n_var - A_base.shape[1]))
+    A_base = hstack([A_base, pad]).tocsr()
+    A = vstack([A_base, *new_sparse]).tocsr()
+    lbv = np.array(all_lb)
+    ubv = np.array(all_ub)
+    cobj = np.zeros(n_var)
+    cobj[D0:D0 + nlev] = 1.0
+    integrality = np.ones(n_var)
+    integrality[D0:] = 0.0
+    bounds = Bounds(
+        np.zeros(n_var),
+        np.concatenate([np.ones(n_var - nlev),
+                        np.full(nlev, np.inf)]))
+    t_build = time_mod.time() - t0
+
+    res = milp(c=cobj, constraints=LinearConstraint(A, lbv, ubv),
+               integrality=integrality, bounds=bounds,
+               options={"time_limit": time_limit})
+    if res.x is None:
+        stats = {"status": res.status, "build_s": t_build,
+                 "vars": n_var, "constraints": A.shape[0],
+                 "bsp": True, "curve": curve, "flop_cap": cap}
+        return None, stats
+    xs = res.x[:n0]
+    bsp_ops = []
+    for oi, (qsel, lvl, v) in enumerate(op_qsel):
+        q_chosen = [q for qv, q, d in qsel if res.x[qv] > 0.5]
+        bsp_ops.append({"level": lvl, "pres": round(float(res.x[v]), 3),
+                        "quota": q_chosen,
+                        "dur": {q: d for _qv, q, d in qsel},
+                        "kind": op_kind[oi]})
+    return finish_solve(ctx, xs, res.fun, res.status,
+                        getattr(res, "mip_gap", None), t_build,
+                        extra_stats={"bsp": True, "curve": curve,
+                                     "flop_cap": cap,
+                                     "levels": nlev,
+                                     "bsp_vars": n_var,
+                                     "bsp_ops": bsp_ops,
+                                     "chosen_idx": [i for i in range(n0)
+                                                    if res.x[i] > 0.5],
+                                     "D": list(res.x[D0:D0 + nlev])})
 
 
 # ------------------------------------------------------------------ the ILP
