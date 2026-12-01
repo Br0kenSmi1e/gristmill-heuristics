@@ -55,6 +55,63 @@ landed classes.
 
 ## Open
 
+- **C-019 joint structure×scheduling [ACTIVE DIRECTION — seeded
+  2026-11-10, design discussion with the user]** — the serial-sum
+  objective models a one-op-at-a-time machine; real execution has 16
+  threads, and the DAG has width (diag_parallel.py, Brent ceilings at
+  (16,64): mp3 1.31×, ccd 1.92×, ccsd 2.32×, adc2 4.96×). Overlap headroom
+  concentrates exactly where the t16 wall losses are (adc2, ccd). Peak
+  memory is NOT binding at (16,64) (parallel list schedule raises peak
+  only 3–10% vs serial; inputs dominate); it becomes the binding
+  constraint at realistic sizes. Ultimate goal (user-stated): joint
+  optimization of sharing space AND scheduling, scheduling choices as
+  integer variables in the ILP.
+
+  Prescribed order (each stage gates the next):
+  - **Stage A — size the prize** (hours, guard-safe, no new deps):
+    extend diag_parallel.py from Brent bounds to per-op time_i(k) from
+    the calibration rates (GEMM-class saturates threads; streaming/
+    permute/lincomb leave threads idle). Report realistic makespan
+    bounds per train problem. FREE SIDEBAR: adc2 C-014 is a FLOP-exact
+    tie in the serial metric — compare DAG width of ours vs
+    benches/candidates/adc2_gristmill.json; a makespan metric may break
+    the tie without a new structural class.
+  - **Stage B — post-pass scheduling** (days): CP-SAT (OR-Tools)
+    RCPSP over the fixed emitted DAGs: interval vars, Cumulative rows
+    for threads AND live bytes, moldable per-op thread quotas from
+    Stage A curves. Measured-vs-predicted makespans on the train set.
+    GO/NO-GO for the joint build: <~10% wall win → stop, pivot to the
+    fusion rival hypothesis (below); >~30% → Stage C justified.
+  - **Stage C — joint encoding** (the research): level-synchronized
+    (BSP) integer encoding INSIDE the existing ILP: schedule the choice
+    variables (y/z/r/h × level × quota copies; duration(i,q) is a
+    build-time constant per choice, so separability is preserved);
+    C_max = Σ_level D_ℓ linear objective replacing the sum; big-M
+    conditional precedence; per-level thread-knapsack and live-bytes
+    rows. Exact solvability expected only at mp3/ccd scale — that IS
+    the encoding-correctness test (design-doc falsifiability pattern).
+    Scaling path: logic-based Benders (ILP master proposes structure,
+    CP-SAT subproblem prices true makespan, cuts feed back) — keeps
+    jointness without a monolithic MIP. ANTI-ENCODING: full disjunctive
+    MIP (z_ij O(n²) binaries, big-M) — known-weak relaxations; a
+    negative there indicts the solver, not the idea.
+  - **Stage D — executor** (mainline, OUT OF SCOPE here): concurrent
+    step execution with per-op thread quotas needs harness/tenferro
+    changes — a mainline-owner decision, deferred until Stage B/C
+    predicted wins justify it.
+
+  Pre-recorded traps (do not rediscover): (1) sharing ANTAGONIZES
+  width — every shared intermediate serializes its consumers; the
+  sum-objective is blind to this, and under a makespan objective
+  duplication can beat sharing; (2) Brent bounds are ceilings, not
+  predictions — ops already thread internally, overlapping two
+  saturating GEMMs gains nothing; (3) rival hypothesis FUSION (fold
+  permutes/lincombs into contractions' epilogues/layouts) attacks the
+  same idle-thread tail with no executor cost — Stage B must decompose
+  the small-op tail into fusible-vs-overlappable before any executor
+  commitment; (4) terminal-criterion amendment (makespan-at-P objective,
+  FLOP ratio demoted to an Axis-1-style constraint row) is a USER
+  decision — flag it, don't assume it.
 - **C-008 sums of sums** (sum nodes whose summands include sum nodes).
   Suspected small; unmeasured.
 - **C-009 unsummed-precursor sharing** (form A·B once, use both

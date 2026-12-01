@@ -4,7 +4,10 @@
 > then `CLASSES.md` (what's been tried, with measured values), then
 > `NOTES.md` (history). Run the battery to see the current state:
 > `tools/joint_search/.venv/bin/python tools/joint_search/run_battery.py "<note"`
-> from the worktree root. The first open work item is B-006.
+> from the worktree root. The active direction is **C-019 joint
+> structure×scheduling** (CLASSES.md, Open section, seeded 2026-11-10):
+> start at its Stage A. Otherwise open work: CLASSES.md Open section
+> (C-008, C-014 blocker), BUGS.md.
 > The repo this branch lives in is shared with another agent — never edit
 > mainline files; never run timing commands except at milestones.
 

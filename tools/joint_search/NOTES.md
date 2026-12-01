@@ -494,3 +494,19 @@ MP4 verify hung until symmetries were reduced (v: antisym pair; d*:
 swap-only). Under-declaring is sound (verification unaffected) but costs
 sharing. The oracle separately brute-force-evaluates each reference term
 over all its labels — slow for 7-factor chains (4 min at (2,3)).
+
+## C-019 seeded: joint structure×scheduling (2026-11-10, user discussion)
+
+Direction seeded by user discussion; full entry in CLASSES.md (Open).
+New tool: diag_parallel.py — pure-JSON DAG analysis (guard-safe, no
+timing): serial work W, critical path CP, Brent(P) bound, width profile,
+peak memory serial vs parallel list schedule. First numbers at (16,64):
+Brent(16) ceilings mp3 1.31×, ccd 1.92×, ccsd 2.32×, adc2 4.96×; parallel
+peak memory only 3–10% above serial (inputs dominate; memory binds at
+realistic sizes, not on the bench corpus). Overlap headroom concentrates
+where the t16 wall losses are (adc2, ccd) — consistent with the idle-
+threads-in-small-ops mechanism. Key structural insight for the joint
+encoding: schedule the ILP CHOICE variables (y/z/r/h × level × quota) —
+a choice fixes its label set, so duration(choice, quota) is a build-time
+constant and the objective stays linear (C_max = Σ D_level). Next session
+starts at Stage A (per-op time_i(k) from calibration rates).
