@@ -100,6 +100,19 @@ landed classes.
     changes — a mainline-owner decision, deferred until Stage B/C
     predicted wins justify it.
 
+  USER DECISIONS (2026-11-10, recorded by request):
+  (a) Terminal criterion: UNCHANGED for now — verified FLOP ratio stays
+  the goal (C-014 stands). Pre-authorized amendment: IF Stage B clears
+  its go/no-go gate, the objective becomes makespan-at-16 with the
+  Axis-1 FLOP cap (≤1.05× baseline) restored as a constraint row —
+  NOTE the cap row was removed after a cf-accounting infeasibility
+  (NOTES.md); re-verify cap accounting against a known feasible point
+  before trusting it. Until that gate, scheduling work reports
+  makespans alongside, never instead of, the FLOP scoreboard.
+  (b) OR-Tools CP-SAT: APPROVED for Stage B onward, branch venv only
+  (tools/joint_search/.venv), version-pinned; the scheduler is a pure
+  consumer of emitted candidate JSONs — no harness/mainline changes.
+
   Pre-recorded traps (do not rediscover): (1) sharing ANTAGONIZES
   width — every shared intermediate serializes its consumers; the
   sum-objective is blind to this, and under a makespan objective
