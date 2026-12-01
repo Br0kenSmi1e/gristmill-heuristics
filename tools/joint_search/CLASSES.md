@@ -113,6 +113,18 @@ landed classes.
     changes — a mainline-owner decision, deferred until Stage B/C
     predicted wins justify it.
 
+  AUTONOMY (2026-11-10, after session 01a23097 stopped post-Stage-A):
+  the stages are GO/NO-GO DECISION POINTS, not stop points. Work
+  continuously through Stage A → B → C; a passed gate means CONTINUE,
+  a failed gate means pivot (to the fusion hypothesis) and continue
+  there. Stop ONLY for: (a) a no-go verdict — report it with the
+  numbers; (b) a hard blocker requiring the user (Stage D mainline
+  edits; anything touching protected sets); (c) resource limits.
+  The Stage-B-conditional objective amendment is ALREADY pre-authorized
+  (below) — it is not a reason to stop. When everything reachable is
+  exhausted, write the final report: per-stage verdicts with numbers,
+  what was tried, what remains and why.
+
   USER DECISIONS (2026-11-10, recorded by request):
   (a) Terminal criterion: UNCHANGED for now — verified FLOP ratio stays
   the goal (C-014 stands). Pre-authorized amendment: IF Stage B clears
