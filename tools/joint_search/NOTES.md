@@ -394,6 +394,77 @@ Held-out scoreboard (flop ratio / wall-ratio model):
 
 B-009 (latent duplicate family-ctx entries) fixed alongside.
 
+## C-019 Stage B: CP-SAT RCPSP over fixed emitted DAGs (2026-12-01)
+
+Tool: sched_cpsat.py (OR-Tools CP-SAT, pinned ortools==9.15.6755, branch
+venv only). Model: moldable per-op quotas via optional fixed-size
+intervals sharing one start var (duration(i,q) a build-time constant
+from the Stage A curves); AddCumulative for threads (cap 16) and live
+bytes (value held [producer-end, last-consumer-end]); precedence via
+end<=start; objective min makespan. Sanity checks S1 (forced q=16, cap
+16 => serial-16 exactly) and S3 (forced q=1, cap 1 => serial-1) pass on
+all 16 combos; S2 (LB <= M <= Stage-A greedy) holds except where the
+solver is time-limited (then reported as FEASIBLE with bound).
+
+Results (memcap=serial; ccsd rows are memcap=none because the capped
+solve produced no incumbent in 60 s — recorded limitation; peaks
+post-checked). Overlap win = serial-16 / CP-SAT makespan:
+
+| cand/curve      | M (s)  | bound | win  | status    |
+|---|---|---|---|---|
+| mp3 ours   ramp/frontier | 0.0316/0.0250 | =M | 1.040/1.315 | OPTIMAL |
+| mp3 grist  ramp/frontier | 0.0359/0.0291 | =M | 1.098/1.356 | OPTIMAL |
+| ccd ours   ramp/frontier | 0.0615/0.0468 | =M | 1.218/1.598 | OPTIMAL |
+| ccd grist  ramp/frontier | 0.0620/0.0437 | =M | 1.319/1.871 | OPTIMAL |
+| ccsd ours  ramp/frontier | 0.0855/0.0680 | .0824/=M | 1.480/1.860 | FEAS/OPT |
+| ccsd grist ramp/frontier | 0.0773/0.0573 | .0507/.0484 | 1.773/2.391 | FEAS/FEAS |
+| adc2 ours  ramp/frontier | 0.0131/0.0106 | =M | 1.275/1.572 | OPTIMAL |
+| adc2 grist ramp/frontier | 0.0130/0.0107 | =M | 1.285/1.573 | OPTIMAL |
+
+GATE VERDICT: GO. Even under the pessimistic ramp curve, predicted
+overlap wins are ccd 21.8%, ccsd 48.0%, adc2 27.5% — at/above the ~30%
+"Stage C justified" threshold on 3 of 4 problems (mp3: 4-32%, its DAG
+is 100% contraction-class, narrow). The Stage-B-conditional objective
+amendment (makespan-at-16 objective + Axis-1 FLOP cap <=1.05x row) is
+therefore ACTIVATED per user decision (a).
+
+COMPARATIVE FINDING (trap 1 materialized): under scheduled makespan,
+gristmill's ccd and ccsd DAGs BEAT ours (ccd 0.0437 vs 0.0468 frontier;
+ccsd 0.0573 vs 0.0680; ramp likewise) despite our lower serial wall —
+our extra sharing narrows the DAG (sharing serializes consumers). mp3
+stays ours; adc2 ties. So a joint structure x scheduling objective
+would sometimes choose LESS sharing than the serial-sum objective picks
+— exactly the Stage C research question.
+
+Measured-vs-predicted (honesty check): predicted serial-16 vs measured
+t16 medians (trials/20261105-131316-wallbench, load 3.8->7.0 caveat):
+mp3 32.8/46.25ms, ccd 74.9/153.6, ccsd 126.5/300.9, adc2 16.7/79.2 —
+the clean_assumed model under-prices absolutes by 1.4-4.7x (layout +
+dispatch + load); verdicts above are model-internal (same pricer both
+sides). Model ours/grist serial-16 ratios 0.83/0.92/0.92/1.00 vs
+measured 0.82/1.06/0.85/1.02 — same regime, mixed order.
+
+Trap-3 decomposition (fusible vs overlappable, shares of serial-16
+wall): mp3 ~100% contraction (nothing fusible); ccd ours 61%
+contraction + 31% lincomb-final + 8% permute; ccsd ours 45%
+contraction + 43% lincomb + 11% permute; adc2 85% fusible (37% final
++ 37% intermediate lincomb + 10% permute), 15% contraction. FUSION
+rival readout: on adc2 (the t16-losing problem) 85% of the idle-thread
+wall is fusible into epilogues/layouts with NO executor cost — fusion
+is the stronger adc2 lever; on ccd/ccsd ~40-55% fusible, the rest
+needs overlap. Stage C joint encoding must cover both.
+
+Memory: uncapped optimal schedules peak at 16-208 MB intermediates
+(vs serial 8-200 MB, +0-30%), resident inputs dominate (48-136 MB);
+not binding at (16,64). The capped solve is solver-expensive at ccsd
+scale (no incumbent in 60 s at 115 ops with variable-size memory
+intervals) — recorded as a scaling limitation; the rows stay in the
+model for realistic-size use.
+
+Stage A correction note: the frontier curve was redefined t1/min(k,s)
+(was ceil(s)) so both curves anchor exactly at t1/t16; Stage A headline
+numbers are unchanged to reported precision.
+
 ## C-019 Stage A: per-op time_i(k) curves + realistic makespan bounds (2026-12-01)
 
 diag_parallel.py extended: each op priced with wallmodel at t=1 and t=16

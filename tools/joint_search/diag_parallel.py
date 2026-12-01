@@ -151,8 +151,11 @@ def curve_time(t1, s, k, variant):
         return 0.0
     if variant == "ramp":
         return t1 / (1.0 + (s - 1.0) * (k - 1) / (P - 1))
-    # frontier: perfect scaling to ceil(s), flat beyond
-    return t1 / min(k, max(1, math.ceil(s)))
+    # frontier: perfect scaling up to s threads, flat beyond; both
+    # curves are anchored at t1 (k=1) and t16 (k=P) and bracket the
+    # unknown intermediate scaling (ramp <= frontier at all 1<k<P
+    # whenever s<=P)
+    return t1 / min(k, max(1.0, s))
 
 
 def kstar(s):

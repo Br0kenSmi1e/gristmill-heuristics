@@ -89,12 +89,24 @@ landed classes.
     FREE SIDEBAR (C-014): NEGATIVE — our adc2 vs gristmill DAGs are
     width-identical (W/CP 4.96); makespan comparisons are mixed within
     ~9% across policies. Makespan does NOT break the adc2 tie.
-  - **Stage B — post-pass scheduling** (days): CP-SAT (OR-Tools)
-    RCPSP over the fixed emitted DAGs: interval vars, Cumulative rows
-    for threads AND live bytes, moldable per-op thread quotas from
-    Stage A curves. Measured-vs-predicted makespans on the train set.
-    GO/NO-GO for the joint build: <~10% wall win → stop, pivot to the
-    fusion rival hypothesis (below); >~30% → Stage C justified.
+  - **Stage B — post-pass scheduling [DONE 2026-12-01: GO]** (days):
+    sched_cpsat.py (CP-SAT, ortools==9.15.6755 pinned in branch venv):
+    moldable optional-interval quotas from Stage A curves, Cumulative
+    threads (16) + live bytes, sanity checks S1/S3 serialization and
+    S2 (LB<=M<=greedy) all pass. Predicted overlap wins vs serial-16
+    (ramp/frontier): mp3 1.04/1.32, ccd 1.22/1.60, ccsd 1.48/1.86,
+    adc2 1.28/1.57 — >=30% on 3 of 4 even under the pessimistic curve
+    => GO, Stage C justified; the objective amendment (makespan-at-16
+    + FLOP cap row) is ACTIVATED. COMPARATIVE: gristmill's ccd/ccsd
+    DAGs schedule BETTER than ours in absolute makespan (trap 1
+    materialized — our sharing narrows width); mp3 ours, adc2 tie.
+    Trap-3 tail decomposition: adc2 85% fusible (lincomb+permute),
+    ccd 39%, ccsd ours 55%, mp3 ~0 — FUSION is the stronger adc2
+    lever, overlap needed for the rest. Measured-vs-predicted: the
+    clean_assumed model under-prices absolutes 1.4-4.7x (layout +
+    dispatch + load); verdicts are model-internal. Memory not binding
+    at (16,64) (+0-30% peak); capped solve solver-expensive at ccsd
+    scale (recorded limitation). Full table in NOTES.md.
   - **Stage C — joint encoding** (the research): level-synchronized
     (BSP) integer encoding INSIDE the existing ILP: schedule the choice
     variables (y/z/r/h × level × quota copies; duration(i,q) is a
