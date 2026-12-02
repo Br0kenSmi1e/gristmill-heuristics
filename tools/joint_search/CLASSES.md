@@ -55,6 +55,57 @@ landed classes.
 
 ## Open
 
+- **C-020 three-currency lattice: bytes moved + bytes live in the ILP
+  [ACTIVE DIRECTION — seeded 2026-12-02, user decision]** — the
+  ultimate objective: the lattice sees all three currencies — FLOPs
+  (arithmetic), bytes (data: moved + live), time (C-019 scheduling
+  axis). Since kernels are backend-owned, everything at our level is
+  the DAG's memory signature; this entry is the structure-level half
+  (no backend, no mainline edits).
+  TASK: develop and implement a SET OF ENCODING RULES bringing the
+  memory axis into the lattice ILP (proto.py), with the same exactness
+  standard as FLOP accounting.
+  Encoding-rule sketches (starting hypotheses; verify and refine):
+  - R1 TRAFFIC COST (linear): bytes(sig) = Π extents of its free
+    labels — a build-time constant per sig, exactly like its FLOP
+    count. Write-once + read-per-use: cost_s = bytes_s·(x_s +
+    Σ{choices referencing s}). The use count IS linear in the
+    decision variables (y/z/r/h referencing the sig). Enters the
+    objective as traffic/bandwidth time, or reported alongside FLOPs
+    as a third currency.
+  - R2 CACHE-REGIME RATE SELECTION (linear, build-time): classify each
+    choice's working set (input+output bytes) against the knee-map
+    (profiles/calibrate-v2.json; mainline knee-mapping for kheavy/
+    singlek at L3=20MB on i5-13400F); pick the rate from the regime.
+    Constant per choice — rate classes change with sizes, so
+    re-classify per solve, not per process.
+  - R3 PEAK CONSTRAINT (the research question): liveness is
+    order-dependent, so peak is NOT a build-time constant. Options,
+    in increasing fidelity: (a) order-free upper bound — Σ bytes of
+    all materialized intermediates + resident inputs ≤ cap (sound,
+    conservative); (b) post-pass check under the emitted serial order
+    (status quo, exact for the emitted order); (c) interval/liveness
+    encoding — a value is live [birth, death]; needs ordering
+    variables (the C-019 level encoding already carries live-bytes
+    rows — reuse it if/when schedule vars enter). Measure the (a)↔(b)
+    gap on the battery FIRST; if (a) is within ~2× of (b) on the
+    train set, (a) suffices for a constraint row.
+  GATE (the B-002 lesson, generalized): the emission self-check must
+  be extended — the emitted program's ACTUAL traffic and peak (from
+  the candidate JSON, diag_parallel-style accounting) must agree
+  with the ILP's byte accounting exactly; a mismatch is a pricing
+  bug, stop and fix before proceeding. Battery + oracle + scoreboard
+  gates unchanged; all battery numbers remain FLOP-verified.
+  FALSIFIABLE PREDICTION: with the traffic term active, ccsd-class
+  structures change first (largest intermediates); mp3/ccd barely
+  move. If nothing changes at (16,64), that is itself a result
+  (traffic invisible at bench sizes — then report the sizes at which
+  it starts to bite, per curve from R2).
+  Relation: C-019 is the time axis (concluded: ILP-first paths
+  measured no-go for TRUE joint; serial structure + CP-SAT post-pass
+  stands). C-020's byte rows are designed to compose with C-019's
+  level encoding later, but C-020 is deployable standalone as a
+  structure-objective upgrade.
 - **C-019 joint structure×scheduling [ACTIVE DIRECTION — seeded
   2026-11-10, design discussion with the user]** — the serial-sum
   objective models a one-op-at-a-time machine; real execution has 16
