@@ -394,6 +394,66 @@ Held-out scoreboard (flop ratio / wall-ratio model):
 
 B-009 (latent duplicate family-ctx entries) fixed alongside.
 
+## C-020 three-currency lattice: bytes moved + bytes live (2026-12-02)
+
+R3 GAP MEASUREMENT FIRST (r3_gap.py, (a) order-free UB vs (b) emitted
+serial peak, (16,64)): our candidates 1.05-1.63x (mp3 1.05, ccd
+1.07-1.11, ccsd 1.38-1.63, adc2 1.37) — within the ~2x rule => (a)
+suffices for a constraint row over OUR reachable structures.
+Gristmill's own DAGs exceed it (ccsd 2.48x) — the UB cannot certify
+structures the ILP doesn't produce; (b) remains the post-pass check.
+
+R1+R2 IMPLEMENTATION (proto.py byte_accounting, called from
+build_global): per-decision-var bytes-moved (cb), R2 regime-split
+traffic time (ct; rank-classed rates vs the L3 knee, re-classified per
+solve via ext), in-L3 bytes (cbi), and the R3(a) bytes-live UB
+(live_vec + live_const). Traffic of cover choices walks the dp2-optimal
+binary tree that emission realizes (emit_binary_tree shares the tree);
+the single-atom no-op-vs-permute decision is order-sensitive and needs
+the leaf's emitted order (cover_leaf_orders) and, for rests, the
+S-frame order keep_term (rest_info) — both pinned by self-check
+failures during development.
+
+EXTENDED SELF-CHECK (hard gate, run_battery): traffic_model ==
+traffic_candidate(emitted) to the BYTE, live_model == live UB of the
+emitted program + resident to the BYTE, and flops_emitted_exact ==
+priced exactly (truthmill first-arg convention const = sum of output
+sizes subtracted). ALL ZERO on the full battery: 8 train combos,
+5 fixtures, 3 held-out (trials/20261202-170445.jsonl).
+
+The gate immediately caught a REAL bug — B-010 (closed, BUGS.md):
+family S-adds + standalone plain evals were priced over CANDIDATE
+members, not chosen ones (partial family coverage overcounted — this
+was also the whole known ccsd 8448-FLOP flop residual), and a
+member-less family could harvest the -p_add flop adjustment (row
+h <= sum(r) added). Fix shifted adc2's wall-optimum slightly; the
+emitted adc2 still ties gristmill exactly (1.0000).
+
+Third-currency numbers on the scoreboard solutions (16,64; bytes moved
+/ in-L3 share / live UB): mp3 241.5MB/40%/160.5MB, ccd
+586.7MB/66%/265.1MB, ccsd 1313.1MB/69%/462.4MB, adc2
+348.5MB/75%/124.2MB.
+
+FALSIFIABLE PREDICTION (c020_traffic.py, lambda sweep {0,1,10,100} x
+sizes {(16,64),(32,128),(64,256)}, every candidate oracle-green):
+CONFIRMED with nuance. ccsd moves first at lambda=1 at every size
+(traffic -0.6%/-1.5%/-0.6% at equal flops; lambda=10: live UB -3%,
+flops worse 0.98); adc2 also moves early (-7% traffic at EQUAL flops
+at lambda=1, all sizes — a free byte-axis win on the C-014 problem);
+mp3/ccd barely move (only same-traffic degenerate restructures until
+lambda=10-100). Traffic is NOT invisible at bench sizes — the (16,64)
+ccsd/adc2 structures genuinely change, so no "bites at size X" curve
+was needed; the regime split (in-L3 share 40-75%) is recorded per run
+in the battery.
+
+R3(a) CAP ROW (live_cap param): sound and emission-exact, but BLUNT —
+on ccd even 0.99x of the current UB is infeasible (every rep's eval
+value counts co-live; the UB is nearly structure-invariant there), on
+ccsd it tightens ~5% (462.4 -> 438.9MB feasible, oracle-green) before
+infeasibility at 0.90x. Verdict: usable as a coarse safety row; the
+fidelity path for peak memory is (c) liveness/interval encoding, which
+composes with C-019's level machinery later.
+
 ## C-019 direction execution: LBBD (Hooker value cuts) + SDC/TU skeleton (2026-12-02)
 
 Priority (1) LOGIC-BASED BENDERS with magnitude-carrying cuts —

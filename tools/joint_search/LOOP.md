@@ -4,12 +4,11 @@
 > then `CLASSES.md` (what's been tried, with measured values), then
 > `NOTES.md` (history). Run the battery to see the current state:
 > `tools/joint_search/.venv/bin/python tools/joint_search/run_battery.py "<note"`
-> from the worktree root. The active direction is **C-020
-> three-currency lattice** (CLASSES.md, Open section, seeded
-> 2026-12-02): encoding rules for bytes-moved + bytes-live in the
-> lattice ILP. C-019 (joint structure×scheduling) is concluded on the
-> branch — its Stage D / fusion / calibration levers are
-> mainline-owned blockers.
+> from the worktree root. The active direction **C-020
+> three-currency lattice** LANDED 2026-12-02 (exact three-currency
+> accounting + hard self-check gate; B-010 closed; falsifiable
+> prediction confirmed). Open work: CLASSES.md Open section (C-008
+> sums-of-sums, C-014 adc2 blocker), BUGS.md.
 > The repo this branch lives in is shared with another agent — never edit
 > mainline files; never run timing commands except at milestones.
 
