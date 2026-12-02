@@ -166,6 +166,18 @@ landed classes.
   LITERATURE PASS + DIRECTION (2026-12-01, web search, user decision:
   STICK TO THE ILP ARCHITECTURE). The joint structure×scheduling problem
   is heavily precedented IN PIECES; the synthesis appears unclaimed.
+  **EXECUTED 2026-12-02, verdicts measured:**
+  (1) LBBD with Hooker value cuts — NO-GO as realizable with HiGHS +
+  OR-Tools: CP-SAT exposes no inference dual (pointwise cuts only),
+  and the structure space is symmetry-plateaued (mp3: >=7 serial-
+  optimal structures at identical true makespan 0.03157, 6-round
+  crawls in both master modes; ccd same). Best structure found = the
+  serial-objective structure. (2) SDC/TU skeleton — the timing+quota
+  layer is LP-near-integral (0-13.5% gaps, fixed DAGs) but the demand
+  row is infeasible at ccsd density, and the JOINT LP relaxation
+  collapses on structure vars (mp3 gap 615-790%) — hardness is the
+  structure layer, not timing; do not climb more encoding-refinement
+  ladders here. Details in NOTES.md 2026-12-02.
   The lattice ILP stays the home of structure decisions (HiGHS); the
   monolithic CP-SAT route (Option 1) is DEMOTED to a falsification
   reference only — not the main line of work. Priorities, in order:

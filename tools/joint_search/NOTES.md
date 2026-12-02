@@ -394,6 +394,57 @@ Held-out scoreboard (flop ratio / wall-ratio model):
 
 B-009 (latent duplicate family-ctx entries) fixed alongside.
 
+## C-019 direction execution: LBBD (Hooker value cuts) + SDC/TU skeleton (2026-12-02)
+
+Priority (1) LOGIC-BASED BENDERS with magnitude-carrying cuts —
+hooker_benders.py; master = lattice ILP (HiGHS) with an eta var in two
+modes (surrogate: eta = sum D_l, upper-bound ordering; floor: eta >=
+W1(x)/16, valid global lower bound since thread-work >= t1 per op for
+our curves), subproblem = CP-SAT true makespan of the emitted DAG
+each round (oracle-checked), cuts eta >= M_k - (M_k - LB)*b_k(x),
+b_k = Hamming distance over base vars, LB = W*/16.
+
+MEASURED VERDICT: NO-GO for pointwise-value-cut LBBD as realizable with
+HiGHS + OR-Tools. Mechanism, quantified: (i) OR-Tools CP-SAT exposes
+NO inference dual via the Python API, so only pointwise cuts exist —
+the literal Hooker "strongest bound inferable from the constraint set"
+is not accessible; (ii) the structure space is SYMMETRY-PLATEAUED:
+mp3 has >= 7 serial-optimal structures ALL evaluating to true makespan
+0.03157 (floor master, 6 rounds, all eta = W*/16 = 0.01116, cut-proof
+movement confirmed by a flops change at round 4); surrogate master:
+6 rounds at eta 0.03156 / true 0.03157; ccd: 6 rounds at eta 0.07980 /
+true 0.06096 (round 3 flops differ). Pointwise cuts cannot break
+plateaus regardless of LB strength. Best structure found anywhere:
+the serial-objective structure (no improvement in 12 master rounds).
+Open refinement recorded (not built): a sig-set-level decomposition
+(master fixes formed-sig SETS, subproblem re-optimizes covers+schedule
+per sig-set) would give class-covering cuts; plateau evidence (mp3
+round 4: different flops, same makespan) suggests plateaus extend
+beyond sig-sets — expected value low.
+
+Priority (2) SDC/TU skeleton (sdc_test.py) — measured answers:
+- S0 pure timing (fixed quotas, precedence): TU, LP = longest path,
+  trivially exact (sanity: matches CP bounds).
+- S1 skeleton + moldable quota selectors + level work/demand rows,
+  fixed DAG: LP relaxation NEAR-INTEGRAL — gaps mp3 7.3%/0.0%, ccd
+  0.1%/13.5%, adc2 12.9%/6.8% (ramp/frontier). The timing+quota layer
+  is LP-quality where feasible.
+- BUT the concurrent-demand row is INFEASIBLE at ccsd density (a level
+  with >16 co-present ops cannot co-fit at quota >= 1; cumulative
+  sequential reuse is irreplaceable there). Recorded: the sound
+  demand-knapsack is not viable at scale, period.
+- JOINT model LP relaxation (relax=True in solve_global_bsp): gaps mp3
+  615%/790%, ccd 17%/29%, adc2 14%/2.4% — the LP collapses on
+  STRUCTURE vars (fractional sharing shares everything), not on
+  timing. Clean separation: the non-TU hardness is the structure
+  layer, not the timing skeleton.
+Conclusion: the SDC skeleton exists but is marginal for the JOINT
+problem — precedence timing was never the hard part; resources need
+cumulative machinery (anti-TU), and structure binaries dominate the
+relaxation. Do not climb further encoding-refinement ladders on this
+axis; the gating deficits are plateau search (LBBD) and surrogate
+fidelity (Stage C), not timing linearization.
+
 ## C-019 Stage C: BSP joint encoding in the ILP (2026-12-01)
 
 Implementation (proto.py): solve_global refactored into build_global +

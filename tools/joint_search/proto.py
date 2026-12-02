@@ -756,7 +756,8 @@ def solve_problem(problem, ext, time_limit=300, sums=True, group=True,
 
 def solve_problem_bsp(problem, ext, time_limit=300, sums=True,
                       group=True, partial_keep=True, curve="ramp",
-                      cap=None, cuts=None):
+                      cap=None, cuts=None, hooker_cuts=None, floor=False,
+                      relax=False):
     """Stage-C BSP makespan objective (C_max = sum D_l), same decision
     space as solve_problem; optional Axis-1 FLOP cap row and Benders
     no-good cuts."""
@@ -766,7 +767,10 @@ def solve_problem_bsp(problem, ext, time_limit=300, sums=True,
                            rep_meta=bp["rep_meta"],
                            rep_pout=bp["rep_pout"],
                            rep_orbit=bp["rep_orbit"], curve=curve,
-                           cap=cap, cuts=cuts)
+                           cap=cap, cuts=cuts, hooker_cuts=hooker_cuts,
+                           floor=floor, relax=relax)
+    if relax:
+        return res
     if res[0] is None:
         return None
     return _pack(bp, res)
@@ -1329,7 +1333,8 @@ def _cover_atoms(atom_sets, cover):
 
 def solve_global_bsp(terms, ext, time_limit=300, sums=True,
                      partial_keep=True, rep_meta=None, rep_pout=None,
-                     rep_orbit=None, curve="ramp", cap=None, cuts=None):
+                     rep_orbit=None, curve="ramp", cap=None, cuts=None,
+                     hooker_cuts=None, floor=False, relax=False):
     """Stage-C joint structure x scheduling encoding: the same cover/
     family/rest decision variables as solve_global, but the objective is
     the level-synchronized (BSP) makespan C_max = sum_level D_l.
@@ -1751,6 +1756,43 @@ def solve_global_bsp(terms, ext, time_limit=300, sums=True,
         coeffs = {i: 1.0 for i in S}
         new_rows.append(("ineq", coeffs, None, len(S) - 1))
 
+    # ---- eta (makespan objective var) + Hooker inference-dual cuts
+    # eta definition rows:
+    #   surrogate mode: eta = sum_l D_l (BSP surrogate; sound UPPER
+    #     bound on true makespan for the same structure — measured)
+    #   floor mode:     eta >= W1(x)/P, W1 = serial wall of the chosen
+    #     structure (valid global LOWER bound on makespan: thread-work
+    #     per op >= t1 for our curves, s<=P)
+    # Hooker value cuts (priority 1, literature pass): for visited
+    # structure S with true makespan M and valid LB,
+    #   eta >= M - (M - LB) * b_S(x),
+    #   b_S(x) = |S| - sum_{i in S} x_i + sum_{i not in S} x_i
+    # exact at x == S, defaults to LB elsewhere. Magnitude-carrying at
+    # the visited point — the cut family Stage C's no-good failure
+    # demanded.
+    ETA = n_var
+    n_var += 1
+    if floor:
+        coeffs = {ETA: 1.0}
+        for j in range(n0):
+            if ctx["c"][j] != 0:
+                coeffs[j] = -ctx["c"][j] / BSP_P
+        new_rows.append(("ineq", coeffs, 0.0, None))
+    else:
+        coeffs = {ETA: 1.0}
+        for l in range(nlev):
+            coeffs[D0 + l] = -1.0
+        new_rows.append(("eq", coeffs, 0.0, 0.0))
+    for (S, M, LB) in (hooker_cuts or []):
+        coeffs = {ETA: 1.0}
+        inS = set(S)
+        for i in range(n0):
+            if i in inS:
+                coeffs[i] = -(M - LB)
+            else:
+                coeffs[i] = (M - LB)
+        new_rows.append(("ineq", coeffs, M - (M - LB) * len(S), None))
+
     # ---- build the final matrices
     from scipy.sparse import dok_matrix, vstack, csr_matrix, hstack
     all_lb = list(ctx["lb"])
@@ -1770,15 +1812,28 @@ def solve_global_bsp(terms, ext, time_limit=300, sums=True,
     lbv = np.array(all_lb)
     ubv = np.array(all_ub)
     cobj = np.zeros(n_var)
-    cobj[D0:D0 + nlev] = 1.0
+    cobj[ETA] = 1.0
     integrality = np.ones(n_var)
     integrality[D0:] = 0.0
     bounds = Bounds(
         np.zeros(n_var),
-        np.concatenate([np.ones(n_var - nlev),
-                        np.full(nlev, np.inf)]))
+        np.concatenate([np.ones(n_var - nlev - 1),
+                        np.full(nlev + 1, np.inf)]))
     t_build = time_mod.time() - t0
 
+    if relax:
+        # LP relaxation of the whole joint model (SDC/TU skeleton
+        # question: is the relaxation near-integral?)
+        integrality = np.zeros(n_var)
+        bounds = Bounds(
+            np.zeros(n_var),
+            np.concatenate([np.ones(n_var - nlev - 1),
+                            np.full(nlev + 1, np.inf)]))
+        res = milp(c=cobj, constraints=LinearConstraint(A, lbv, ubv),
+                   integrality=integrality, bounds=bounds,
+                   options={"time_limit": time_limit})
+        return ((float(res.fun) if res.fun is not None else None),
+                {"status": res.status, "relaxed": True})
     res = milp(c=cobj, constraints=LinearConstraint(A, lbv, ubv),
                integrality=integrality, bounds=bounds,
                options={"time_limit": time_limit})
@@ -1804,6 +1859,8 @@ def solve_global_bsp(terms, ext, time_limit=300, sums=True,
                                      "bsp_ops": bsp_ops,
                                      "chosen_idx": [i for i in range(n0)
                                                     if res.x[i] > 0.5],
+                                     "floor": floor,
+                                     "eta": float(res.x[ETA]),
                                      "D": list(res.x[D0:D0 + nlev])})
 
 
