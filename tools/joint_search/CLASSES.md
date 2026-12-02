@@ -163,6 +163,58 @@ landed classes.
   (tools/joint_search/.venv), version-pinned; the scheduler is a pure
   consumer of emitted candidate JSONs — no harness/mainline changes.
 
+  LITERATURE PASS + DIRECTION (2026-12-01, web search, user decision:
+  STICK TO THE ILP ARCHITECTURE). The joint structure×scheduling problem
+  is heavily precedented IN PIECES; the synthesis appears unclaimed.
+  The lattice ILP stays the home of structure decisions (HiGHS); the
+  monolithic CP-SAT route (Option 1) is DEMOTED to a falsification
+  reference only — not the main line of work. Priorities, in order:
+  (1) LOGIC-BASED BENDERS DECOMPOSITION — the named method for exactly
+  this split: MILP master + CP scheduling subproblem, linked by cuts
+  from the INFERENCE DUAL ("strongest bound inferable from the
+  constraint set") — this is the literature name for the "value cuts"
+  Stage C demanded after no-goods failed. Hooker, "Planning and
+  Scheduling by Logic-Based Benders Decomposition" (Operations
+  Research 2007); Coban & Hooker (2011); and a 2013 note reporting
+  LBBD 2-3 ORDERS OF MAGNITUDE faster than commercial MIP on
+  planning+scheduling. This path keeps the ILP architecture AND is
+  exact in the limit — it is the primary next work item.
+  (2) SDC/TU SKELETON — Cong & Zhang, "An Efficient and Versatile
+  Scheduling Algorithm Based On SDC Formulation" (DAC 2006; FPGA Hall
+  of Fame): timing constraints as difference constraints
+  x_i - x_j <= c; totally-unimodular matrix => the LP relaxation is
+  INTEGRAL for the timing skeleton. The strongest known counterexample
+  to "scheduling can't be linearized well." Renewable-resource rows
+  (threads/memory) go on top iteratively. Investigate before climbing
+  more of the level-refinement ladder: can our time variables get an
+  SDC skeleton (start times + precedence + level-free resource rows)?
+  (3) ENCODING NAME + CEILING — the Stage C BSP encoding is the
+  "event-based MILP" family: Koné, Artigues, Lopez, Computers & OR
+  2011 (~218 cites): Start/End and On/Off event formulations, var
+  count independent of time horizon. Our measured lossiness is the
+  documented ceiling of this family, not an implementation bug; cite
+  it as such. Refinement ladder (finer quotas, per-op levels,
+  energetic-reasoning rows, macro-clustering) remains open but is
+  SECONDARY to (1) and (2).
+  Novelty boundary amendment: joint "what × when" ILP is SOLVED in
+  high-level synthesis — OSCAR (Landwehr, Marwedel, Domer 1994) and
+  Wilson et al. 1995 solve scheduling+allocation+binding (sharing ×
+  scheduling × registers) simultaneously at tens-of-ops scale; also
+  Sittel et al. 2018 modulo-scheduling ILP. What appears unclaimed:
+  the combination with tensor-CSE sharing at our scale + liveness
+  peak memory + measured per-op time_i(k) curves. Record before any
+  I-entry.
+  Domain precedents for the pieces: Allam, Ramanujam, Baumgartner,
+  Sadayappan, "Memory Minimization for Tensor Contractions using ILP"
+  (IPDPS 2006, TCE/coupled-cluster lineage) — the memory dimension in
+  our exact domain (serial loops). "Multiprocessor Scheduling with
+  Memory Constraints" (arXiv 2507.17411, 2025) — DAG × processors ×
+  memory, complexity + exact solutions. time_i(k) curve precedent:
+  Wu & Loiseau (EJOR 2023) speedup = linear to a threshold then
+  sublinear (our ramp/frontier bracket, with approximation theory);
+  Perotin, Sun, Raghavan (2021) moldable precedence-constrained list
+  scheduling bounds.
+
   Pre-recorded traps (do not rediscover): (1) sharing ANTAGONIZES
   width — every shared intermediate serializes its consumers; the
   sum-objective is blind to this, and under a makespan objective
