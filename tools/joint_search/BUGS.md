@@ -3,6 +3,34 @@
 One entry per bug: symptom, mechanism (verified BEFORE fix), exposing
 fixture, fix, regression pointer. CLOSED entries kept for audit.
 
+## B-010 family costs priced over candidate members, not chosen [CLOSED]
+- symptom: found by the C-020 byte-traffic self-check (hard gate):
+  ILP byte accounting vs emitted candidate traffic mismatched on ccsd
+  (+10.5 MB model-side), and a degenerate family with ZERO covered
+  members was chosen on the ccsd_energy fixture (it harvested the
+  first-arg-free -p_add flop adjustment).
+- mechanism (verified by per-section diffing vs the emitted program):
+  (i) comb_cost priced family S-adds and non-consistent members'
+  standalone plain evals over ALL CANDIDATE members; emission covers
+  only CHOSEN members (r vars) — partial family coverage overcounted.
+  This was also the whole known ccsd 8448-FLOP flop residual
+  (= 4096+4096+256, the partially-covered singles families).
+  (ii) single-atom rest covers: the no-op-vs-permute decision is
+  order-sensitive; emission compares the leaf's written order against
+  keep_term (S-frame-renamed), not sorted(keep) (r:11 of ccsd pinned).
+- fix: S-arg reads and plain member evals charged per chosen member on
+  the r vars; h keeps combine + S write + family-result args + the
+  -p_add first-arg-free flop adjustment; row h <= sum(r) forbids
+  member-less families; live-UB root values charged only when an op is
+  actually emitted; keep_term stored in rest_info.
+- regression: the extended battery self-check — traffic delta == 0 B,
+  live-UB delta == 0 B, flops_emitted_exact == priced exactly on all
+  train problems (both sym modes), fixtures, and held-out
+  (trials/20261202-170229.jsonl, trials/20261202-170445.jsonl).
+- side effects: adc2's wall-optimum structure shifted slightly under
+  the more faithful S-add wall accounting (emitted flops unchanged:
+  the 1.0000 tie stands); eom_ccsd flops 0.9424 -> 0.9440.
+
 ## B-001 permute direction (pi vs pi^{-1}) [CLOSED]
 - symptom: wrong values whenever a non-self-inverse output permutation
   rides a shared evaluation.

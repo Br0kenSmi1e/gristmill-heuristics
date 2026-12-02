@@ -75,10 +75,27 @@ def one(problem_path, tag, sizes, sym):
     priced_wall = proto.wallmodel.price_candidate_wall(
         prog, sizes, proto.wall_rates())
     check = harness_check(problem_path, cand_path)
+    # C-020 extended emission self-check (hard gate): the ILP's byte
+    # accounting must agree with the emitted program's ACTUAL traffic
+    # and live-bytes upper bound exactly; a divergence is a pricing bug.
+    tr_actual, tr_in, _tr_out = proto.traffic_candidate(prog, sizes)
+    lv_actual = proto.live_ub_candidate(prog, sizes) + \
+        pack["stats"]["resident_bytes"]
+    tr_delta = pack["stats"]["traffic_model_bytes"] - tr_actual
+    lv_delta = pack["stats"]["live_ub_model_bytes"] - lv_actual
+    flop_delta = pack["stats"]["flops_emitted_exact"] - priced
     return {"tag": tag, "ilp_objective_wall_s": pack["obj"],
             "ilp_objective_flops": pack["stats"]["flops_at_solution"],
+            "flop_model_minus_emitted": flop_delta,
             "emitted_priced": priced, "emitted_wall_s": priced_wall,
             "wall_check_delta_s": priced_wall - pack["obj"],
+            "traffic_model_bytes": pack["stats"]["traffic_model_bytes"],
+            "traffic_actual_bytes": tr_actual,
+            "traffic_in_l3_bytes": pack["stats"]["traffic_in_l3_bytes"],
+            "traffic_check_delta": tr_delta,
+            "live_ub_model_bytes": pack["stats"]["live_ub_model_bytes"],
+            "live_ub_actual_bytes": lv_actual,
+            "live_ub_check_delta": lv_delta,
             "check": check, "solve_s": round(time.time() - t0, 2)}
 
 
@@ -115,7 +132,9 @@ def main():
             record["results"].append(rec)
             print(f"{tag}: flop-ratio {rec['ratio']:.4f} "
                   f"wall-ratio(model) {rec['wall_ratio_model']:.4f} "
-                  f"pass {rec['check']['pass']}")
+                  f"pass {rec['check']['pass']} "
+                  f"traffic-delta {rec['traffic_check_delta']:.0f}B "
+                  f"live-delta {rec['live_ub_check_delta']:.0f}B")
 
     for f in FIXTURES:
         rec = one(os.path.join(HERE, "fixtures", f + ".json"),
@@ -151,6 +170,15 @@ def main():
 
     fails = [r["tag"] for r in record["results"]
              if not r["check"]["pass"]]
+    # C-020 hard gate: byte accounting must match emission exactly
+    # (allow only a tiny float-level residue, bytes); flop accounting
+    # likewise (flops_emitted_exact vs priced)
+    fails += [r["tag"] + "(traffic)" for r in record["results"]
+              if abs(r.get("traffic_check_delta", 0.0)) > 1.0]
+    fails += [r["tag"] + "(live_ub)" for r in record["results"]
+              if abs(r.get("live_ub_check_delta", 0.0)) > 1.0]
+    fails += [r["tag"] + "(flops)" for r in record["results"]
+              if abs(r.get("flop_model_minus_emitted", 0.0)) > 1.0]
     print("FAILURES:" if fails else "all pass",
           ", ".join(fails) if fails else "")
     sys.exit(1 if fails else 0)

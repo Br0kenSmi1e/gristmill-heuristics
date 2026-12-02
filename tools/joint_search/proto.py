@@ -61,6 +61,111 @@ def add_units(elems, rank):
     return wallmodel.wall_add_unit(elems, rank, wall_rates()), elems
 
 
+# ------------------------------------------------- C-020 byte accounting
+
+def _cover_atoms(atom_sets, cover):
+    """Mirror cover_choices' atom assembly (blocks + uncovered singles)."""
+    used = frozenset().union(*(b[0] for b in cover)) if cover \
+        else frozenset()
+    atoms = [sorted(b[2]) for b in cover]
+    for i in range(len(atom_sets)):
+        if i not in used:
+            atoms.append(sorted(atom_sets[i]))
+    return atoms
+
+
+def dp_tree_traffic(atoms, out_labels, dom, ext, leaf_orders=None,
+                    emit_order=None):
+    """C-020 R1/R2: bytes moved + regime-split + traffic time of the
+    dp2-optimal binary tree that emission realizes for a cover
+    (emit_binary_tree shares the tree, and internal node label sets
+    equal dp_tree_wall's result_labels — verified by reading
+    emit_binary_tree). Returns (bytes, seconds, in_l3_bytes,
+    internal_live_bytes) where internal_live_bytes = sum of non-root
+    step output bytes (the tree's intermediate values).
+
+    leaf_orders: the emitted label ORDER per atom (blocks: canonical
+    border order renamed into parent space; raw factors: written order).
+    emit_order: the output order EMISSION uses (rest evals write the
+    S-frame order keep_term, not the pricing order keep) — both are
+    needed for the single-atom no-op-vs-permute decision, which is
+    order-sensitive in emission (r:11 of ccsd pinned this)."""
+    rates = wall_rates()
+    _w, _f, tree, rl = wallmodel.dp_tree_wall(atoms, list(out_labels),
+                                              dom, ext, rates, step_cost)
+
+    def _b(labels):
+        p = 1
+        for l in labels:
+            p *= ext[dom[l]]
+        return 8.0 * p
+
+    tb = tt = tin = tlive = 0.0
+
+    def mask(node):
+        if isinstance(node, int):
+            return 1 << node
+        return mask(node[0]) | mask(node[1])
+
+    def walk(node):
+        nonlocal tb, tt, tin, tlive
+        lt, rt = node
+        la = sorted(atoms[lt]) if isinstance(lt, int) else walk(lt)
+        lb = sorted(atoms[rt]) if isinstance(rt, int) else walk(rt)
+        out = sorted(rl(mask(node)))
+        ws = _b(la) + _b(lb) + _b(out)
+        tb += ws
+        max_rank = max(len(out), len(la), len(lb))
+        if max_rank >= 5:
+            bw = rates.bw_hi_in if ws <= rates.l3_bytes \
+                else rates.bw_hi_out
+        else:
+            bw = rates.bw_lo_in if ws <= rates.l3_bytes \
+                else rates.bw_lo_out
+        tt += ws / bw
+        if ws <= rates.l3_bytes:
+            tin += ws
+        if mask(node) != (1 << len(atoms)) - 1:
+            tlive += _b(out)
+        return out
+
+    if isinstance(tree, int):
+        # single atom: emission emits nothing iff the leaf already has
+        # the emission output order, else one permute (relabel) step.
+        leaf_ord = (list(leaf_orders[0]) if leaf_orders is not None
+                    else sorted(atoms[tree]))
+        ref_ord = list(emit_order) if emit_order is not None \
+            else list(out_labels)
+        if leaf_ord != ref_ord:
+            ws = _b(leaf_ord) + _b(sorted(out_labels))
+            tb += ws
+            tt += ws / rates.bw_view
+            if ws <= rates.l3_bytes:
+                tin += ws
+        return tb, tt, tin, tlive
+    walk(tree)
+    return tb, tt, tin, tlive
+
+
+def cover_leaf_orders(cover, factors):
+    """Emitted label order per atom of a cover (aligned with
+    _cover_atoms: blocks in cover order, then uncovered factors in
+    index order). Block order = canonical border renamed into parent
+    space (emission: tuple(ren_inv[c] for c in border)); raw factors
+    keep their written order."""
+    orders = []
+    used = frozenset()
+    for b in cover:
+        used |= b[0]
+        _body, cfree_b, _cdom = canon_record(b[1])
+        ren_inv = {v: k for k, v in b[3].items()}
+        orders.append(tuple(ren_inv[c] for c in cfree_b))
+    for i, (_tid, ls) in enumerate(factors):
+        if i not in used:
+            orders.append(tuple(ls))
+    return orders
+
+
 # ------------------------------------------------------------------ parsing
 
 SYMS = {}
@@ -740,15 +845,17 @@ def _pack(bp, res):
 
 
 def solve_problem(problem, ext, time_limit=300, sums=True, group=True,
-                  partial_keep=True):
+                  partial_keep=True, byte_weight=0.0, live_cap=None):
     """One joint ILP over ALL outputs: cross-output sharing via a shared
     universe; term permutation orbits collapsed (representative solved once,
-    members ride as free permutes). Serial-sum wall objective."""
+    members ride as free permutes). Serial-sum wall objective
+    (+ optional byte_weight x traffic time; optional R3(a) live cap)."""
     bp = build_problem(problem, ext, group)
     res = solve_global(bp["all_terms"], ext, time_limit, sums,
                        partial_keep=partial_keep,
                        rep_meta=bp["rep_meta"], rep_pout=bp["rep_pout"],
-                       rep_orbit=bp["rep_orbit"])
+                       rep_orbit=bp["rep_orbit"], byte_weight=byte_weight,
+                       live_cap=live_cap)
     if res[0] is None:
         return None
     return _pack(bp, res)
@@ -891,10 +998,11 @@ def build_global(terms, ext, sums=True,
     # rests may themselves use materialized product intermediates: each
     # (family, member) gets rest-cover choices, exactly like terms
     rchoices = {}   # (gamma, t) -> [(cover, wall_cost, flop_cost)]
+    rest_info = {}  # (gamma, t) -> (rest factors, keep, keep_term)
     for gamma, ctx in fam_ctx.items():
         gsig, cf_rest, out_g = gamma[:3]
         _, cfree, cdom = canon_record(gsig)
-        for (tt, idxs, _, _) in ctx:
+        for (tt, idxs, ren, _sg) in ctx:
             term = terms[tt]
             k = len(term["factors"])
             rest = [term["factors"][i] for i in range(k) if i not in idxs]
@@ -919,6 +1027,13 @@ def build_global(terms, ext, sums=True,
                     if ssig in candset:
                         rblocks.append((cidx, ssig, free, sren, ssgn))
             atom_sets = [set(ls) for _, ls in rest]
+            # keep_term: the order EMISSION writes the rest value in
+            # (S-frame-renamed cf_rest + kept positions) — the no-op
+            # decision is order-sensitive (r:11 of ccsd pinned this).
+            ren_inv = {v: k for k, v in ren.items()}
+            keep_out = [p for p in range(term["rank"]) if p not in out_g]
+            keep_term = [ren_inv[c] for c in cf_rest] + keep_out
+            rest_info[(gamma, tt)] = (rest, keep, keep_term)
             rchoices[(gamma, tt)] = cover_choices(atom_sets, rblocks, keep,
                                                   term["dom"], ext)
         # per-output S add + combine costs; only identity-perm members
@@ -973,33 +1088,27 @@ def build_global(terms, ext, sums=True,
                 cw += 2.0 * pcomb / wall_rates().r_gemm
             else:
                 cw += 3.0 * pcomb * 8.0 / wall_rates().bw_mul
-            cw += n_add_units * wallmodel.wall_add_unit(p_add, rank_add,
-                                                        wall_rates())
-            cf_ += (2 if cf_rest else 1) * pcomb + n_add_units * p_add
+            # B-010 (C-020 byte gate exposed): S-adds are charged PER
+            # CHOSEN MEMBER on the r vars, not per candidate here (the
+            # old n_add_units accounting overcounted under partial family
+            # coverage — the ccsd 8448-FLOP flop residual was exactly
+            # this). h keeps the combine and the first-arg-free FLOP
+            # adjustment (-p_add, truthmill (m-1) convention) once per
+            # output; NO wall adjustment (the S-sum wall is ~n_memb add
+            # units, all charged on r; a negative h wall made the ILP
+            # take garbage families — measured on adc2).
+            if (2 if cf_rest else 1) * pcomb < p_add:
+                # guard: cf_rest not subset of cfree (never seen on the
+                # corpus; would make cf negative) — clamp and note
+                print(f"B-010 guard: pcomb {pcomb} < p_add {p_add} "
+                      f"for {str(gamma)[:60]}", file=sys.stderr)
+            cf_ += (2 if cf_rest else 1) * pcomb - p_add
             comb_cost[gamma] = (cw, cf_)
-        # non-identity perm members of covered reps are emitted
-        # separately (plain full evaluation) UNLESS the family is
-        # orbit-consistent (C-016: they ride the family result for free)
-        extra_w, extra_f = 0.0, 0
-        if fam_sig.get(gamma) is None:
-            for tt, _, _, _ in ctx:
-                meta = (rep_meta or {}).get(tt)
-                if not meta:
-                    continue
-                for _lt, pi in meta["members"][1:]:
-                    if not all(p == q for p, q in enumerate(pi)):
-                        term = terms[tt]
-                        w, f, _, _ = dp2([list(ls) for _, ls in
-                                          term["factors"]],
-                                         list(range(term["rank"])),
-                                         term["dom"], ext)
-                        extra_w += w
-                        extra_f += f
-        cw, cf_ = comb_cost[gamma]
-        comb_cost[gamma] = (cw + extra_w, cf_ + extra_f)
+        # B-010 cont'd: non-identity members' standalone plain evals are
+        # charged per covered rep on the r vars below (sadd_*), not per
+        # candidate here.
 
     # C-012/C-016 sum-orbit clusters over final-lincomb items: ungrouped
-    # reps (z-covered) and orbit-consistent family results, clustered per
     # output by identical orbit signature. A cluster emits one pre-sum
     # that the whole orbit rides, saving (k-1)*m adds of the output size.
     clusters = []   # (items, saving); items = ("z", rep) | ("h", gamma)
@@ -1093,15 +1202,14 @@ def build_global(terms, ext, sums=True,
             c[nx + ny + j] = w
             cf[nx + ny + j] = f
     for j, g in enumerate(hvars):
-        # a chosen family contributes 1 + (#non-identity perm members of
-        # its covered reps, emitted standalone) final-lincomb args
+        # a chosen family contributes 1 final-lincomb arg per owning
+        # output (its result); orbit-consistent families (C-016) add one
+        # permuted arg per orbit element. B-010: non-consistent members'
+        # standalone plain-eval args are charged per covered rep on the
+        # r vars, not here.
         lc_units = 0
         lc_wall = 0.0
         if rep_pout:
-            # a family may span outputs (emitted once per owning output):
-            # sum the per-output lincomb units. Orbit-consistent families
-            # (C-016) emit one arg plus one permuted arg per orbit element;
-            # others emit one standalone arg per non-identity member.
             fsig = fam_sig.get(g)
             ovs = []
             for tt, _, _, _ in fam_ctx[g]:
@@ -1113,28 +1221,55 @@ def build_global(terms, ext, sums=True,
                        if rep_pout[tt][0] == ov][0]
                 po = rep_pout[tt0][1]
                 rank = rep_meta[tt0]["rank"] if tt0 in rep_meta else 0
-                if fsig is not None:
-                    n_args = 1 + len(fsig)
-                else:
-                    n_args = 1
-                    for tt, _, _, _ in fam_ctx[g]:
-                        if rep_pout[tt][0] != ov:
-                            continue
-                        meta = (rep_meta or {}).get(tt)
-                        if meta:
-                            n_args += sum(
-                                1 for _lt, pi in meta["members"][1:]
-                                if not all(p == q
-                                           for p, q in enumerate(pi)))
+                n_args = 1 + len(fsig) if fsig is not None else 1
                 lc_units += po * n_args
                 lc_wall += wallmodel.wall_add_unit(po, rank,
                                                    wall_rates()) * n_args
         cw, cfl = comb_cost[g]
         c[h0 + j] = cw + lc_wall
         cf[h0 + j] = cfl + lc_units
+    # B-010 per-member S-add + standalone plain-eval charges (per
+    # CHOSEN member — partial family coverage is priced exactly).
+    sadd_w = {}
+    sadd_f = {}
+    for gamma, ctxf in fam_ctx.items():
+        gsig, cf_rest, out_g = gamma[:3]
+        _, cfree, cdom = canon_record(gsig)
+        for (tt, idxs, _, _) in ctxf:
+            term = terms[tt]
+            w_acc = 0.0
+            f_acc = 0
+            if rep_pout:
+                ov, po = rep_pout[tt]
+                rank = (rep_meta or {}).get(tt, {}).get(
+                    "rank", term["rank"])
+                # S-arg: one read of the S-space per chosen member
+                for (ov2, p_add, rank_add, _na, _pc, _rc, _h) in \
+                        comb_detail.get(gamma, []):
+                    if ov2 == ov:
+                        w_acc += wallmodel.wall_add_unit(
+                            p_add, rank_add, wall_rates())
+                        f_acc += p_add
+                # non-consistent family: standalone plain evals per
+                # non-identity member of this rep (+ one final arg each)
+                if fam_sig.get(gamma) is None:
+                    meta = (rep_meta or {}).get(tt)
+                    if meta:
+                        for _lt, pi in meta["members"][1:]:
+                            if all(p == q for p, q in enumerate(pi)):
+                                continue
+                            w0_, f0_, _, _ = dp2(
+                                [list(ls) for _, ls in term["factors"]],
+                                list(range(term["rank"])), term["dom"],
+                                ext)
+                            w_acc += w0_ + wallmodel.wall_add_unit(
+                                po, rank, wall_rates())
+                            f_acc += f0_ + po
+            sadd_w[(gamma, tt)] = w_acc
+            sadd_f[(gamma, tt)] = f_acc
     for j, (g, t, ci) in enumerate(rvars):
-        c[r0 + j] = r_cov[(g, t)][ci][1]
-        cf[r0 + j] = r_cov[(g, t)][ci][2]
+        c[r0 + j] = r_cov[(g, t)][ci][1] + sadd_w[(g, t)]
+        cf[r0 + j] = r_cov[(g, t)][ci][2] + sadd_f[(g, t)]
     # C-012/C-016 sum-orbit clusters: if every item of a cluster is
     # chosen (reps z-covered, families chosen), the final lincomb merges
     # the orbit over one pre-sum, saving (k-1)*m adds of the output size.
@@ -1190,6 +1325,15 @@ def build_global(terms, ext, sums=True,
         row[0, h0 + j] = 1.0
         row[0, s0 + s_idx[fam_sigma[g]]] = -1.0
         rows.append(row); lb.append(-np.inf); ub.append(0.0)
+        # B-010: a chosen family must cover >= 1 member (else it is pure
+        # waste — and the first-arg-free flop adjustment would be a
+        # discount exploit; ccsd_energy fixture exposed this)
+        row = lil_matrix((1, n))
+        row[0, h0 + j] = 1.0
+        for jj, (g2, _t, _ci) in enumerate(rvars):
+            if g2 == g:
+                row[0, r0 + jj] = -1.0
+        rows.append(row); lb.append(-np.inf); ub.append(0.0)
         if g[0] in candset:
             row = lil_matrix((1, n))
             row[0, h0 + j] = 1.0
@@ -1218,10 +1362,206 @@ def build_global(terms, ext, sums=True,
                tchoices=tchoices, rchoices=rchoices, sub_of=sub_of,
                candset=candset, fams=fams, fam_sigma=fam_sigma,
                comb_cost=comb_cost, comb_detail=comb_detail, terms=terms,
+               rest_info=rest_info,
                ext=ext, rep_meta=rep_meta, rep_pout=rep_pout,
                rep_orbit=rep_orbit, x_idx=x_idx, t0=t0)
+    byte_accounting(ctx)
     return ctx
 
+
+def byte_accounting(ctx):
+    """C-020 R1/R2/R3(a): per-decision-var bytes-moved (cb), traffic
+    time at R2 regime rates (ct), in-L3 bytes (cbi), and bytes-live
+    upper-bound (live_vec + live_const), mirroring emission exactly
+    (B-010: per-CHOSEN-member family accounting; single-atom no-op
+    evals materialize no value). Self-check (hard gate): cb@x +
+    traffic_const must equal traffic_candidate(emitted) and
+    live_vec@x + live_const must equal live_ub_candidate(emitted) +
+    resident. A divergence is a pricing bug — stop and fix."""
+    terms = ctx["terms"]
+    ext = ctx["ext"]
+    rep_meta = ctx["rep_meta"] or {}
+    rep_pout = ctx["rep_pout"] or {}
+    nx, ny = ctx["nx"], ctx["ny"]
+    h0, s0, r0, w0 = ctx["h0"], ctx["s0"], ctx["r0"], ctx["w0"]
+    n = ctx["n"]
+    fam_ctx, fam_sig = ctx["fam_ctx"], ctx["fam_sig"]
+    rates = wall_rates()
+
+    def _b(labels, dom):
+        p = 1
+        for l in labels:
+            p *= ext[dom[l]]
+        return 8.0 * p
+
+    def _t(bytes_, rank):
+        """R2 traffic time: bytes / regime rate (rank class + L3 knee,
+        re-classified per solve via ext)."""
+        if rank >= 5:
+            bw = rates.bw_hi_in if bytes_ <= rates.l3_bytes \
+                else rates.bw_hi_out
+        else:
+            bw = rates.bw_lo_in if bytes_ <= rates.l3_bytes \
+                else rates.bw_lo_out
+        return bytes_ / bw
+
+    cb = np.zeros(n)
+    ct = np.zeros(n)
+    cbi = np.zeros(n)
+    live = np.zeros(n)
+    _dbg = {}
+
+    def acc(idx, b, rank, lv=0.0, tag=None):
+        cb[idx] += b
+        ct[idx] += _t(b, rank)
+        if b <= rates.l3_bytes:
+            cbi[idx] += b
+        live[idx] += lv
+        if tag:
+            _dbg[tag] = _dbg.get(tag, 0.0) + b
+
+    # resident inputs (const): max bytes per tensor id over usages
+    tb = {}
+    for term in terms:
+        for tid, ls in term["factors"]:
+            tb[tid] = max(tb.get(tid, 0.0), _b(ls, term["dom"]))
+    resident = sum(tb.values())
+    p_out_of = {}
+    for t, (ov, po) in rep_pout.items():
+        p_out_of[ov] = po
+    rank_of = {t: rep_meta.get(t, {}).get("rank", 0)
+               for t in rep_pout}
+    # const: final lincomb output writes (one per output)
+    traffic_const = sum(8.0 * po for po in p_out_of.values())
+    live_const = resident + traffic_const
+
+    def n_nonid(t):
+        meta = rep_meta.get(t)
+        if not meta:
+            return 0
+        return sum(1 for _lt, pi in meta["members"][1:]
+                   if not all(p == q for p, q in enumerate(pi)))
+
+    def tree_acc(idx, atoms, out_labels, dom, orders, root_bytes, tag,
+                 emit_order=None):
+        """Traffic of the cover's emitted tree; live = internal steps'
+        outputs + the root value IFF an op is actually emitted
+        (single-atom no-op covers materialize nothing)."""
+        b, t, bi, il = dp_tree_traffic(atoms, out_labels, dom, ext,
+                                       orders, emit_order)
+        cb[idx] += b
+        ct[idx] += t
+        cbi[idx] += bi
+        _dbg[tag] = _dbg.get(tag, 0.0) + b
+        emitted = b > 0.0
+        live[idx] += il + (root_bytes if emitted else 0.0)
+        return b
+
+    # y vars: formation tree traffic; the root value bytes ride x_s
+    # ONLY if an op is emitted (else the sig's value is the atom itself)
+    y_root = {}
+    for j, (ys, cover, _w, _f) in enumerate(ctx["yvars"]):
+        rec = ctx["U"][ys]
+        atoms = _cover_atoms([set(ls) for _, ls in rec["cfactors"]],
+                             cover)
+        rb = _b(sorted(rec["cfree"]), rec["cdom"])
+        b = tree_acc(nx + j, atoms, list(rec["cfree"]), rec["cdom"],
+                     cover_leaf_orders(cover, rec["cfactors"]), rb, "y")
+        y_root[(ys, j)] = (b > 0.0, rb)
+    # x vars: charged at solve time via the y linkage — approximated by
+    # max over covers (an upper bound; the self-check uses the chosen
+    # cover's exact value via y, see finish_solve live check note).
+    # NB: for exactness the root bytes ride the y var when emitted.
+    # z vars: eval tree + final-lincomb args + permute ops
+    for j, (zt, cover, _w, _f) in enumerate(ctx["zvars"]):
+        term = terms[zt]
+        atoms = _cover_atoms([set(ls) for _, ls in term["factors"]],
+                             cover)
+        rb = 0.0
+        if rep_pout:
+            ov, po = rep_pout[zt]
+            rb = po * 8.0
+        tree_acc(nx + ny + j, atoms, list(range(term["rank"])),
+                 term["dom"], cover_leaf_orders(cover, term["factors"]),
+                 rb, "z_eval")
+        if rep_pout:
+            ov, po = rep_pout[zt]
+            rank = rank_of[zt]
+            nn = n_nonid(zt)
+            acc(nx + ny + j, po * 8.0 * (1 + nn), rank, tag="z_args")
+            acc(nx + ny + j, po * 16.0 * nn, rank,
+                lv=po * 8.0 * nn, tag="z_perm")
+    # r vars: rest tree + S-arg read (B-010 per chosen member) +
+    # non-consistent-family standalone plain member evals
+    for j, (g, t, ci) in enumerate(ctx["rvars"]):
+        cover, _w, _f = ctx["r_cov"][(g, t)][ci]
+        rest, keep, keep_term = ctx["rest_info"][(g, t)]
+        term = terms[t]
+        atoms = _cover_atoms([set(ls) for _, ls in rest], cover)
+        tree_acc(r0 + j, atoms, keep, term["dom"],
+                 cover_leaf_orders(cover, rest), _b(keep, term["dom"]),
+                 "r", emit_order=keep_term)
+        if rep_pout:
+            ov, po = rep_pout[t]
+            rank = rank_of.get(t, term["rank"])
+            for (ov2, p_add, rank_add, _na, _pc, _rc, _h) in \
+                    ctx["comb_detail"].get(g, []):
+                if ov2 == ov:
+                    acc(r0 + j, p_add * 8.0, rank_add, tag="r_Sarg")
+            if fam_sig.get(g) is None:
+                meta = rep_meta.get(t)
+                if meta:
+                    for _lt, pi in meta["members"][1:]:
+                        if all(p == q for p, q in enumerate(pi)):
+                            continue
+                        atoms_p = [list(ls) for _, ls in
+                                   term["factors"]]
+                        tree_acc(r0 + j, atoms_p,
+                                 list(range(term["rank"])), term["dom"],
+                                 None, po * 8.0, "h_plain")
+                        acc(r0 + j, po * 8.0, rank, tag="h_plain_arg")
+    # h vars: per owning output — S-sum output write + combine einsum +
+    # final-lincomb args + (consistent) orbit permute ops
+    for gi, g in enumerate(ctx["hvars"]):
+        gsig = g[0]
+        _body, cfree, cdom = canon_record(gsig)
+        for (ov, p_add, rank_add, n_add, pcomb, rank_comb, has_cr) \
+                in ctx["comb_detail"][g]:
+            po = p_out_of.get(ov, 0)
+            rank = rank_of.get(
+                next((tt for tt, _, _, _ in fam_ctx[g]
+                      if rep_pout.get(tt, (None, None))[0] == ov), None),
+                rank_comb)
+            acc(h0 + gi, p_add * 8.0, rank_add, tag="h_S")  # S write
+            bcof = _b(sorted(cfree), cdom)
+            acc(h0 + gi, bcof + p_add * 8.0 + po * 8.0, rank_comb,
+                tag="h_comb")
+            live[h0 + gi] += p_add * 8.0 + po * 8.0
+            fsig = fam_sig.get(g)
+            na = 1 + len(fsig) if fsig is not None else 1
+            acc(h0 + gi, po * 8.0 * na, rank, tag="h_args")
+            if fsig is not None:
+                acc(h0 + gi, po * 16.0 * len(fsig), rank,
+                    lv=po * 8.0 * len(fsig), tag="h_perm")
+    # w vars (clusters): pre-sum op + cluster permutes + final-arg and
+    # per-item-permute deltas (see NOTES.md C-020 derivation)
+    for ci, (ks, _sv, _sw, ov, sig, po, rank) in \
+            enumerate(ctx["clusters"]):
+        k = len(ks)
+        m = len(sig)
+        tr = po * 8.0 * ((k + 1) - (k - 1) * (1 + m) - 2 * (k - 1) * m)
+        acc(w0 + ci, tr, rank, tag="w")
+        live[w0 + ci] += po * 8.0 * ((1 + m) - k * m)
+
+    ctx["cb"] = cb
+    ctx["ct"] = ct
+    ctx["cbi"] = cbi
+    ctx["live_vec"] = live
+    ctx["live_const"] = live_const
+    ctx["traffic_const"] = traffic_const
+    ctx["resident_bytes"] = resident
+    ctx["cb_debug"] = dict(_dbg)
+    ctx["flop_const"] = float(sum(p_out_of.values()))
 
 def finish_solve(ctx, xs, fun, status, mip_gap, t_build, extra_stats=None):
     """Shared post-solve packing for the global arm: stats + chosen +
@@ -1241,7 +1581,21 @@ def finish_solve(ctx, xs, fun, status, mip_gap, t_build, extra_stats=None):
     if extra_stats:
         stats.update(extra_stats)
     stats["flops_at_solution"] = float(cf @ xs)
+    # truthmill's (m-1) convention for the final lincomb: cf charges po
+    # per arg; emitted flops are (n_args - 1)*po — the difference is the
+    # constant sum of output sizes. flops_emitted_exact must equal the
+    # emitted candidate's priced flops EXACTLY (B-010 closed the ccsd
+    # 8448 residual — it was the partial-coverage family overcount).
+    stats["flops_emitted_exact"] = float(cf @ xs) - ctx["flop_const"]
     stats["objective_wall_s"] = float(fun)
+    # C-020 third-currency diagnostics (self-checked against the emitted
+    # program in run_battery)
+    stats["traffic_model_bytes"] = float(ctx["cb"] @ xs) \
+        + ctx["traffic_const"]
+    stats["traffic_in_l3_bytes"] = float(ctx["cbi"] @ xs)
+    stats["live_ub_model_bytes"] = float(ctx["live_vec"] @ xs) \
+        + ctx["live_const"]
+    stats["resident_bytes"] = ctx["resident_bytes"]
     # diagnostic payload for the wall self-check (diag_wall.py): chosen
     # vars with their (wall, flop) costs
     stats["chosen"] = {
@@ -1276,16 +1630,28 @@ def finish_solve(ctx, xs, fun, status, mip_gap, t_build, extra_stats=None):
 
 def solve_global(terms, ext, time_limit=300, sums=True,
                  partial_keep=True, rep_meta=None, rep_pout=None,
-                 rep_orbit=None):
-    """Exact multi-level sharing ILP, serial-sum wall objective.
-    Returns ((obj, sol, U, stats), stats)."""
+                 rep_orbit=None, byte_weight=0.0, live_cap=None):
+    """Exact multi-level sharing ILP, serial-sum wall objective
+    (optionally + byte_weight x R2 traffic time, C-020), optional R3(a)
+    bytes-live cap row. Returns ((obj, sol, U, stats), stats)."""
     ctx = build_global(terms, ext, sums, partial_keep, rep_meta,
                        rep_pout, rep_orbit)
     from scipy.sparse import vstack
-    A = vstack(ctx["rows"]).tocsr()
+    rows = list(ctx["rows"])
+    lb = list(ctx["lb"])
+    ub = list(ctx["ub"])
+    if live_cap is not None:
+        row = lil_matrix((1, ctx["n"]))
+        for j in range(ctx["n"]):
+            if ctx["live_vec"][j]:
+                row[0, j] = ctx["live_vec"][j]
+        rows.append(row)
+        lb.append(-np.inf)
+        ub.append(live_cap - ctx["live_const"])
+    A = vstack(rows).tocsr()
     t_build = time_mod.time() - ctx["t0"]
-    res = milp(c=ctx["c"], constraints=LinearConstraint(A, ctx["lb"],
-                                                      ctx["ub"]),
+    cobj = ctx["c"] + byte_weight * ctx["ct"]
+    res = milp(c=cobj, constraints=LinearConstraint(A, lb, ub),
                integrality=np.ones(ctx["n"]),
                bounds=Bounds(np.zeros(ctx["n"]), np.ones(ctx["n"])),
                options={"time_limit": time_limit})
@@ -1320,15 +1686,7 @@ def bsp_throughput(s, q, curve):
     return min(q, max(1.0, s))  # frontier
 
 
-def _cover_atoms(atom_sets, cover):
-    """Mirror cover_choices' atom assembly (blocks + uncovered singles)."""
-    used = frozenset().union(*(b[0] for b in cover)) if cover \
-        else frozenset()
-    atoms = [sorted(b[2]) for b in cover]
-    for i in range(len(atom_sets)):
-        if i not in used:
-            atoms.append(sorted(atom_sets[i]))
-    return atoms
+# _cover_atoms is module-level (shared with byte_accounting).
 
 
 def solve_global_bsp(terms, ext, time_limit=300, sums=True,
@@ -1466,26 +1824,13 @@ def solve_global_bsp(terms, ext, time_limit=300, sums=True,
     z_lvl_max = {}
     for j, (zt, _c, _w, _f) in enumerate(ctx["zvars"]):
         z_lvl_max[zt] = max(z_lvl_max.get(zt, -1), z_lvl[j])
-    # rest factor sets (mirror the rchoices construction)
-    rest_of = {}
-    for gamma, ctxf in fam_ctx.items():
-        for (tt, idxs, _, _) in ctxf:
-            term = terms_l[tt]
-            k = len(term["factors"])
-            rest = [term["factors"][i] for i in range(k)
-                    if i not in idxs]
-            rest_labels = {l for _, ls in rest for l in ls}
-            keep = sorted({l for _, ls in
-                           [term["factors"][i] for i in sorted(idxs)]
-                           for l in ls} & rest_labels) + \
-                sorted(p for p in range(term["rank"])
-                       if p in rest_labels)
-            rest_of[(gamma, tt)] = (rest, keep)
+    # rest factor sets: shared with byte_accounting via ctx
+    rest_of = ctx["rest_info"]
     r_lvl = []
     r_lvl_max = {}
     for j, (g, t, ci) in enumerate(ctx["rvars"]):
         cover, w, _f = ctx["r_cov"][(g, t)][ci]
-        rest, keep = rest_of[(g, t)]
+        rest, keep, _keep_term = rest_of[(g, t)]
         term = terms_l[t]
         atoms = _cover_atoms([set(ls) for _, ls in rest], cover)
         max_st, steps_p = cover_tree_ops(atoms, keep, term["dom"])
@@ -2573,6 +2918,50 @@ def emit_global(solpack, ext):
 
 
 # --------------------------------------------------------------- candidate
+
+def traffic_candidate(cand, ext):
+    """C-020 R1/R2 bytes-moved accounting of an emitted candidate,
+    computed from the JSON alone: per step, sum of input bytes +
+    output bytes (each arg counted once; tensor args included).
+    Returns (total_bytes, in_l3_bytes, out_l3_bytes) where the regime
+    split classifies each step's working set against the L3 knee
+    (wallmodel.Rates.l3_bytes; R2 re-classifies per solve, i.e. per
+    ext)."""
+    rates = wall_rates()
+    tot = 0
+    tin = 0
+    for v in cand["values"]:
+        key = "Einsum" if "Einsum" in v else "LinComb"
+        code = v[key]["code"]
+        dom = code["domains"]
+        def _b(labels):
+            p = 1
+            for l in labels:
+                p *= ext[dom[str(l)]]
+            return 8 * p
+        in_b = sum(_b(ls) for ls in code["inputs"])
+        out_b = _b(code["output"])
+        tot += in_b + out_b
+        if in_b + out_b <= rates.l3_bytes:
+            tin += in_b + out_b
+    return tot, tin, tot - tin
+
+
+def live_ub_candidate(cand, ext):
+    """C-020 R3(a) order-free bytes-live upper bound of an emitted
+    candidate, from the JSON alone: sum of all emitted step output
+    bytes (resident input tensors are NOT in the JSON; add them
+    separately via the problem's reference if wanted)."""
+    tot = 0
+    for v in cand["values"]:
+        key = "Einsum" if "Einsum" in v else "LinComb"
+        code = v[key]["code"]
+        p = 1
+        for l in code["output"]:
+            p *= ext[code["domains"][str(l)]]
+        tot += 8 * p
+    return tot
+
 
 def price_candidate(cand, ext):
     """truthmill log_flops convention, exact integer total."""
