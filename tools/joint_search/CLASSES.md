@@ -55,6 +55,58 @@ landed classes.
 
 ## Open
 
+- **C-021 monolithic CP-SAT joint model: tractability test
+  [ACTIVE DIRECTION — seeded 2026-12-02, user decision]** — build the
+  FULL joint problem (structure × scheduling × memory) as ONE CP-SAT
+  model and measure tractability. Motivation: it is the only route
+  exact-by-construction (no surrogate); the C-019 record says the ILP
+  surrogate is lossy at ccsd scale and LBBD is plateau-bound, but the
+  monolith itself is UNTESTED. User's steering insight (recorded): use
+  CP-SAT's per-constraint routing — LP worker on the linear fragment,
+  propagators on cumulative — and guide with (a) DECISION STRATEGY:
+  branch on structure booleans FIRST (commits structure early,
+  activates the scheduling propagators — the visibility-coupling fix),
+  (b) HINT: seed with the serial-objective solution (from the existing
+  ILP) — improves fast, though proving optimality still needs the dual
+  bound.
+  IMPLEMENTATION NOTE: Python first (branch venv has ortools pinned;
+  sched_cpsat.py is the scheduling-layer reference) — the Rust bridge
+  is productization, NOT a prerequisite.
+  MODEL (four layers):
+  (1) Sharing lattice — existing structure encoding from proto.py
+      solve_global (x/y/z + closure rows) transcribed as CP-SAT
+      booleans + linear rows; reuse the CURRENT family machinery
+      (h/r/s/w) for the additive layer in phase 1 (the biclique mask
+      hierarchy is phase 2, below).
+  (2) Scheduling — optional intervals per chosen op (presence =
+      choice boolean), moldable quota alternatives with durations from
+      the Stage A curves (diag_parallel), precedence end<=start,
+      Cumulative threads (cap 16), makespan objective.
+  (3) Memory — traffic as a linear price vector (R1 of C-020);
+      live-bytes Cumulative (value held [producer-end,
+      last-consumer-end], exact peak row); resident inputs included.
+  (4) Constraints — FLOP cap row (Axis-1 <=1.05x baseline, linear).
+  FALSIFICATION GATES (in order):
+  G1 mp3: must reproduce the known joint-optimal makespan EXACTLY
+     (reference: sched_cpsat post-pass of the serial structure +
+      Stage C BSP-ILP surrogate, which was exact at mp3).
+  G2 ccd: must match or beat the CP-SAT post-pass makespan of the
+     serial structure; stall (>10 min without competitive incumbent)
+     = measured negative, monolith route dead, asymmetric
+     generator-judge architecture stands.
+  PHASE 2 (after gates): replace the additive layer with the BICLIQUE
+  MASK HIERARCHY (user's design, 2026-12-02 discussion): maximal
+  rank-one bicliques from term bipartitions (kernel's GraphKey
+  hash-grouped generation — NOT raw BK enumeration, F-005), activation
+  bits + per-side mask bits (rank-one soundness is hereditary under
+  masks — free), support-containment rows between layers, per-term
+  factor-disjointness, prices linear in mask bits. This subsumes
+  C-004/005/006/012/016 uniformly AND adds general rectangular
+  (|left|>=2) factorizations the current family layer lacks.
+  STANDING RULES as usual (battery, oracle-verify any emitted
+  candidate, load guard, no mainline edits); record trial lines per
+  gate outcome.
+
 - **C-019 joint structure×scheduling [ACTIVE DIRECTION — seeded
   2026-11-10, design discussion with the user]** — the serial-sum
   objective models a one-op-at-a-time machine; real execution has 16
