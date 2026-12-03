@@ -1,0 +1,871 @@
+#!/usr/bin/env python3
+"""mono_cpsat.py — C-021 Phase 1: the FULL joint problem (structure x
+scheduling x memory) as ONE monolithic CP-SAT model.
+
+Exact-by-construction (no surrogate): the structure layer is the lattice
+ILP's own encoding (proto.build_global rows transcribed 1:1 as CP-SAT
+booleans + linear rows — the SAME linear constraints, so the structure
+space is identical to the serial ILP's); the scheduling layer is
+sched_cpsat's moldable RCPSP but with op presence = structure booleans
+and conditional precedence (OnlyEnforceIf on both endpoints' presence);
+the memory layer is C-020 R1 traffic (linear, reported + self-checked)
++ live-bytes Cumulative (value held [producer-end, max-consumer-end),
+conditional deaths via channeled ends); the Axis-1 FLOP cap row.
+
+Steering (recorded in CLASSES.md C-021): decision strategy branches on
+the structure booleans FIRST (commits structure early); hint = the
+serial-objective ILP solution.
+
+Op inventory mirrors emission exactly (the Stage C tree-step lesson):
+each cover choice realizes its dp2-optimal binary tree of 2-input
+steps; S-sums/final-lincombs have CHOICE-LINEAR sizes (n_args is linear
+in the member/coverage vars); permute ops carry presence indicators
+(p >= chosen - sum cluster w) as in the BSP encoding.
+
+Gates:
+  G1 mp3: must reproduce the known joint-optimal makespan EXACTLY
+    (0.03157 s ramp / 0.02496 s frontier — Stage B/C cross-validated).
+  G2 ccd: must match or beat the CP-SAT post-pass makespan of the
+    serial structure (0.06096 ramp / 0.04683 frontier); stall >10 min
+    without a competitive incumbent = measured negative.
+
+Usage: mono_cpsat.py <problem> [ramp|frontier] [timelimit_s] [cap_ratio]
+"""
+
+import json
+import os
+import subprocess
+import sys
+from collections import defaultdict
+
+import numpy as np
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.abspath(os.path.join(HERE, "..", ".."))
+sys.path.insert(0, HERE)
+
+from ortools.sat.python import cp_model  # noqa: E402
+
+import proto  # noqa: E402
+import wallmodel  # noqa: E402
+
+P = 16
+SCALE = 1_000_000   # seconds -> microseconds
+HARNESS = os.path.join(ROOT, "target", "debug", "harness")
+
+
+def harness_check(problem_json, cand_json):
+    r = subprocess.run([HARNESS, "check", problem_json, "--sizes",
+                        "0=3,1=5", "--candidate", cand_json],
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        return False
+    return json.loads(r.stdout)["pass"]
+
+
+def tree_steps_detail(atoms, out_labels, dom, ext, rates1, rates16):
+    """Per-step detail of the dp2-optimal binary tree (shared with
+    emission): returns (steps, root_idx_or_None) with steps = list of
+    (t1, t16, out_labels, childrefs) where childrefs = tuple of
+    ("leaf", atom_idx) | ("step", step_idx)."""
+    _w, _f, tree, rl = wallmodel.dp_tree_wall(
+        [list(a) for a in atoms], list(out_labels), dom, ext, rates1,
+        proto.step_cost)
+
+    def mask(node):
+        if isinstance(node, int):
+            return 1 << node
+        return mask(node[0]) | mask(node[1])
+
+    steps = []
+
+    def walk(node):
+        lt, rt = node
+        if isinstance(lt, int):
+            la, ld = sorted(atoms[lt]), ("leaf", lt)
+        else:
+            la, ld = walk(lt)
+        if isinstance(rt, int):
+            lb, rd = sorted(atoms[rt]), ("leaf", rt)
+        else:
+            lb, rd = walk(rt)
+        out = sorted(rl(mask(node)))
+        t1 = wallmodel.einsum_wall([la, lb], out, dom, ext, rates1,
+                                   layout="clean_assumed")
+        t16 = wallmodel.einsum_wall([la, lb], out, dom, ext, rates16,
+                                    layout="clean_assumed")
+        idx = len(steps)
+        steps.append((t1, t16, out, (ld, rd)))
+        return out, ("step", idx)
+
+    if isinstance(tree, int):
+        return [], None
+    walk(tree)
+    return steps, len(steps) - 1
+
+
+class Mono:
+    def __init__(self, prob_name, ext, curve="ramp", cap_ratio=1.05,
+                 time_limit=600, memory=True):
+        self.prob_name = prob_name
+        self.ext = ext
+        self.curve = curve
+        self.time_limit = time_limit
+        self.memory = memory
+        problem = json.load(
+            open(f"{ROOT}/benches/chemistry/{prob_name}.json"))
+        proto.SYMS = problem["symmetries"]
+        self.problem = problem
+        bp = proto.build_problem(problem, ext)
+        self.bp = bp
+        ctx = proto.build_global(bp["all_terms"], ext, True, True,
+                                 bp["rep_meta"], bp["rep_pout"],
+                                 bp["rep_orbit"])
+        self.ctx = ctx
+        grist = proto.price_candidate(
+            json.load(open(f"{ROOT}/benches/candidates/"
+                           f"{prob_name}_gristmill.json")), ext)
+        self.grist_flops = grist
+        self.cap = cap_ratio * grist if cap_ratio else None
+
+        self.rates1 = wallmodel.Rates(threads=1)
+        self.rates16 = wallmodel.Rates(threads=16)
+
+        self.ops = []        # op dicts: kind, pres (X indices), t1, t16,
+                             # bytes, deps [(op, cond X-idxs)],
+                             # fq (fixed quota), size_terms
+        self.xtra = []       # CP-SAT-side indicator bools (beyond base)
+        self.xtra_rows = []  # channeling rows over (base + xtra) vars
+        self._build_inventory()
+
+    # ----------------------------- inventory
+    def dur_q(self, t1, t16, q):
+        s = t1 / t16 if t16 > 0 else 1.0
+        return max(1, int(round(t1 / proto.bsp_throughput(s, q,
+                                                          self.curve)
+                                * SCALE)))
+
+    def quotas(self, t1, t16):
+        s = t1 / t16 if t16 > 0 else 1.0
+        return [1] if s <= 1.0 else list(proto.BSP_QUOTAS)
+
+    def add_op(self, kind, pres, t1, t16, out_bytes, deps=(),
+               fixed_quota=None, size_terms=None, size_const=0,
+               size_s=1.0, src=None):
+        idx = len(self.ops)
+        self.ops.append({"kind": kind, "pres": list(pres), "t1": t1,
+                         "t16": t16, "bytes": out_bytes,
+                         "deps": list(deps), "fq": fixed_quota,
+                         "size_terms": size_terms,
+                         "size_const": size_const, "size_s": size_s,
+                         "src": src})
+        return idx
+
+    def _build_inventory(self):
+        ctx = self.ctx
+        ext = self.ext
+        terms = ctx["terms"]
+        rep_meta = ctx["rep_meta"] or {}
+        rep_pout = ctx["rep_pout"] or {}
+        fam_ctx, fam_sig = ctx["fam_ctx"], ctx["fam_sig"]
+        nx, ny = ctx["nx"], ctx["ny"]
+        h0, r0, w0 = ctx["h0"], ctx["r0"], ctx["w0"]
+        rates1, rates16 = self.rates1, self.rates16
+
+        def nn_of(t):
+            meta = rep_meta.get(t)
+            if not meta:
+                return 0
+            return sum(1 for _lt, pi in meta["members"][1:]
+                       if not all(p == q for p, q in enumerate(pi)))
+
+        # ---- formation / eval / rest trees
+        self.yroot = {}          # (sig, yvar_j) -> root op idx
+        self.yroots_of_sig = defaultdict(list)
+        self.zroot = {}          # (t, zvar_j) -> root op idx
+        self.zcovers = defaultdict(list)
+        self.rroot = {}          # (g, t, ci) -> root op idx
+        self._pending_block = []  # (consumer op idx, block sig)
+
+        def register_tree(kind, pres, atom_sets, cover, out_labels, dom,
+                          factors, emit_order=None):
+            """One op group per tree step; EVERY cover gets a root op:
+            single-atom covers become a relay (0-duration pass-through
+            when the leaf already has the emitted order, else the
+            permute step emission really emits — C-020 semantics).
+            Without relays, no-op covers break the precedence chain
+            (measured: monolith claimed 0.03105 on mp3 vs true 0.0325).
+            Returns op id list (root last)."""
+            atoms = proto._cover_atoms(atom_sets, cover)
+            nb = len(cover)
+            pending = []   # (local step idx, block sig)
+            steps, root = tree_steps_detail(atoms, out_labels, dom, ext,
+                                            rates1, rates16)
+            if root is None:
+                orders = proto.cover_leaf_orders(cover, factors)
+                ref_ord = list(emit_order) if emit_order is not None \
+                    else list(out_labels)
+                fired = list(orders[0]) != ref_ord
+                if fired:
+                    t1 = wallmodel.einsum_wall(
+                        [list(orders[0])], ref_ord, dom, ext, rates1,
+                        layout="clean_assumed")
+                    t16 = wallmodel.einsum_wall(
+                        [list(orders[0])], ref_ord, dom, ext, rates16,
+                        layout="clean_assumed")
+                else:
+                    t1 = t16 = 0.0
+                ob = 1
+                for l in out_labels:
+                    ob *= ext[dom[l]]
+                if nb == 1:
+                    pending.append((0, cover[0][1]))
+                oid = self.add_op(kind + "_relay", pres, t1, t16,
+                                  8.0 * ob, [], src=(kind, pres[0], -1,
+                                                     tuple(out_labels)))
+                for (lidx, bsig) in pending:
+                    self._pending_block.append((oid, bsig))
+                return [oid]
+            ids = []
+            for si, (t1, t16, out, (ld, rd)) in enumerate(steps):
+                deps = []
+                for dep in (ld, rd):
+                    if dep[0] == "step":
+                        deps.append((ids[dep[1]], ()))
+                    elif dep[1] < nb:
+                        # block leaf: defer to post-pass resolution —
+                        # the block's own formation ops may not exist
+                        # yet (yvars order is not dependency-sorted;
+                        # measured: op94's missing edge on mp3)
+                        pending.append((len(ids), cover[dep[1]][1]))
+                ob = 1
+                for l in out:
+                    ob *= ext[dom[l]]
+                ids.append(self.add_op(kind, pres, t1, t16, 8.0 * ob,
+                                       deps, src=(kind, pres[0], si,
+                                                  tuple(out))))
+            for (lidx, bsig) in pending:
+                self._pending_block.append((ids[lidx], bsig))
+            return ids
+
+        # formations
+        for j, (ys, cover, _w, _f) in enumerate(ctx["yvars"]):
+            rec = ctx["U"][ys]
+            ids = register_tree("y", [nx + j],
+                                [set(ls) for _, ls in rec["cfactors"]],
+                                cover, list(rec["cfree"]), rec["cdom"],
+                                rec["cfactors"])
+            self.yroot[(ys, j)] = ids[-1]
+            self.yroots_of_sig[ys].append((j, ids[-1]))
+        # term evals
+        for j, (zt, cover, _w, _f) in enumerate(ctx["zvars"]):
+            term = terms[zt]
+            ids = register_tree("z", [nx + ny + j],
+                                [set(ls) for _, ls in term["factors"]],
+                                cover, list(range(term["rank"])),
+                                term["dom"], term["factors"])
+            self.zroot[(zt, j)] = ids[-1]
+            self.zcovers[zt].append(j)
+        # family rests
+        for j, (g, t, ci) in enumerate(ctx["rvars"]):
+            cover, _w, _f = ctx["r_cov"][(g, t)][ci]
+            rest, keep, keep_term = ctx["rest_info"][(g, t)]
+            term = terms[t]
+            ids = register_tree("r", [r0 + j],
+                                [set(ls) for _, ls in rest], cover,
+                                keep, term["dom"], rest,
+                                emit_order=keep_term)
+            self.rroot[(g, t, ci)] = ids[-1]
+        # resolve deferred block deps (every cover root of the sig;
+        # presence is automatic on both endpoints)
+        for (oid, bsig) in self._pending_block:
+            for (yj, rid) in self.yroots_of_sig.get(bsig, []):
+                self.ops[oid]["deps"].append((rid, ()))
+
+        # ---- S-sums + combines (per family per output) + plain evals
+        self.comb_op = {}
+        for gi, g in enumerate(ctx["hvars"]):
+            gsig = g[0]
+            _body, cfree, cdom = proto.canon_record(gsig)
+            for (ov, p_add, rank_add, _na, pcomb, rank_comb, has_cr) \
+                    in ctx["comb_detail"][g]:
+                po = next(rep_pout[tt][1] for tt, _, _, _ in fam_ctx[g]
+                          if rep_pout[tt][0] == ov)
+                # S-sum: lincomb over the CHOSEN members' rests —
+                # duration is linear in the member-coverage vars.
+                # Per-arg unit = wall_add_unit (== lincomb_wall's
+                # per-input cost; verified against step_wall), priced
+                # at t1 and scaled per quota by the class curve.
+                u1 = wallmodel.wall_add_unit(p_add, rank_add, rates1)
+                u16 = wallmodel.wall_add_unit(p_add, rank_add, rates16)
+                s_lc = u1 / u16 if u16 > 0 else 1.0
+                membs = [(g2, t, ci)
+                         for (g2, t, ci) in self.rroot
+                         if g2 == g and rep_pout[t][0] == ov]
+                size_terms = [(r0 + ctx["r_idx"][(g2, t, ci)],
+                               u1) for (g2, t, ci) in membs]
+                deps = [(self.rroot[(g2, t, ci)],
+                         (h0 + gi,)) for (g2, t, ci) in membs]
+                sid = self.add_op(
+                    "S", [h0 + gi], 0.0, 0.0, p_add * 8.0, deps,
+                    size_terms=size_terms,
+                    size_const=u1,   # the output write share
+                    size_s=s_lc)
+                # combine: exact per-step pricing (set-based) — the
+                # GEMM-rate formula misprices reduce-class combines
+                # (measured: 0.03us vs 0.5us on mp3's energy combine)
+                t0_terms = [tt for tt, _, _, _ in fam_ctx[g]
+                            if rep_pout[tt][0] == ov]
+                term0 = terms[t0_terms[0]]
+                _, cf_rest, out_g = g[:3]
+                keep_pos = [p for p in range(term0["rank"])
+                            if p not in out_g]
+                comb_dom = dict(cdom)
+                for p in keep_pos:
+                    comb_dom[p] = term0["dom"][p]
+                for p in range(term0["rank"]):
+                    comb_dom[p] = term0["dom"][p]
+                t1c = wallmodel.einsum_wall(
+                    [sorted(cfree), sorted(cf_rest) + keep_pos],
+                    list(range(term0["rank"])), comb_dom, ext, rates1,
+                    layout="clean_assumed")
+                t16c = wallmodel.einsum_wall(
+                    [sorted(cfree), sorted(cf_rest) + keep_pos],
+                    list(range(term0["rank"])), comb_dom, ext, rates16,
+                    layout="clean_assumed")
+                deps = [(sid, ())]
+                if gsig in ctx["candset"]:
+                    for (yj, rid) in self.yroots_of_sig.get(gsig, []):
+                        deps.append((rid, (h0 + gi,)))
+                cid = self.add_op("comb", [h0 + gi], t1c, t16c,
+                                  po * 8.0, deps)
+                self.comb_op[(g, ov)] = cid
+            # plain member evals (non-consistent families only)
+            if fam_sig.get(g) is None:
+                for tt, _, _, _ in fam_ctx[g]:
+                    meta = rep_meta.get(tt)
+                    if not meta:
+                        continue
+                    term = terms[tt]
+                    atoms = [list(ls) for _, ls in term["factors"]]
+                    steps, root = tree_steps_detail(
+                        atoms, list(range(term["rank"])), term["dom"],
+                        ext, rates1, rates16)
+                    for _lt, pi in meta["members"][1:]:
+                        if all(p == q for p, q in enumerate(pi)):
+                            continue
+                        for ci in range(len(ctx["r_cov"][(g, tt)])):
+                            pres = [r0 + ctx["r_idx"][(g, tt, ci)]]
+                            if root is None:
+                                # single-factor member term: relay op
+                                # (emission may still permute it)
+                                self.add_op("plain_relay", pres, 0.0,
+                                            0.0, 0.0, [])
+                                continue
+                            ids = []
+                            for si, (t1, t16, out, (ld, rd)) in \
+                                    enumerate(steps):
+                                deps = [(ids[d[1]], ())
+                                        for d in (ld, rd)
+                                        if d[0] == "step"]
+                                ob = 1
+                                for l in out:
+                                    ob *= ext[term["dom"][l]]
+                                ids.append(self.add_op("plain", pres,
+                                                       t1, t16,
+                                                       8.0 * ob, deps))
+
+        # ---- cluster pre-sums + their orbit permutes
+        self.w_op = {}
+        for ci, (ks, _sv, _sw, ov, sig, po, rank) in \
+                enumerate(ctx["clusters"]):
+            k = len(ks)
+            m = len(sig)
+            u1 = wallmodel.wall_add_unit(po, rank, rates1)
+            u16 = wallmodel.wall_add_unit(po, rank, rates16)
+            deps = []
+            for kind, idx in ks:
+                if kind == "z":
+                    for cj in self.zcovers.get(idx, []):
+                        rid = self.zroot.get((idx, cj))
+                        if rid is not None:
+                            deps.append((rid, (w0 + ci, nx + ny + cj)))
+                else:
+                    cop = self.comb_op.get((idx, ov))
+                    if cop is not None:
+                        deps.append((cop, (w0 + ci,
+                                           h0 + ctx["h_idx"][idx])))
+            wid = self.add_op("wsum", [w0 + ci], u1 * k, u16 * k,
+                              po * 8.0, deps, fixed_quota=1)
+            self.w_op[ci] = wid
+            for _pi, _rho in sig:
+                t1p = wallmodel.permute_wall(po, rank, rates1)
+                t16p = wallmodel.permute_wall(po, rank, rates16)
+                self.add_op("wperm", [w0 + ci], t1p, t16p, po * 8.0,
+                            [(wid, ())])
+
+        # ---- unclustered-item permutes with indicator bools
+        # indicator xtra bool p: p >= chosen_item - sum(w_c containing)
+        self.perm_ind = {}
+        xtra_of = {}   # (kind, key, ov) -> xtra index
+        clusters_of_item = defaultdict(list)
+        for ci, (ks, _sv, _sw, ov, sig, po, rank) in \
+                enumerate(ctx["clusters"]):
+            for kind, idx in ks:
+                clusters_of_item[(kind, idx)].append(ci)
+
+        def add_indicator(coeffs_pos, coeffs_neg):
+            """p with p >= sum(pos) - sum(neg), p <= pos each,
+            p <= 1 - neg each. Returns xtra index."""
+            xi = self.ctx["n"] + len(self.xtra)
+            self.xtra.append(xi)
+            return xi
+
+        for t, cjs in self.zcovers.items():
+            ov, po = rep_pout[t]
+            nn = nn_of(t)
+            if nn == 0:
+                continue
+            rank = rep_meta.get(t, {}).get("rank", 0)
+            xi = add_indicator(None, None)
+            xtra_of[("z", t)] = xi
+            self.xtra_rows.append(
+                ("ind_z", xi, t, list(clusters_of_item.get(("z", t),
+                                                           []))))
+            for cj in cjs:
+                rid = self.zroot.get((t, cj))
+                if rid is None:
+                    continue
+                for _ in range(nn):
+                    t1p = wallmodel.permute_wall(po, rank, rates1)
+                    t16p = wallmodel.permute_wall(po, rank, rates16)
+                    self.perm_ind.setdefault(t, []).append(
+                        self.add_op("perm", [xi], t1p, t16p, po * 8.0,
+                                    [(rid, (xi,))]))
+        for gi, g in enumerate(ctx["hvars"]):
+            fsig = fam_sig.get(g)
+            if not fsig:
+                continue
+            ovs = []
+            for tt, _, _, _ in fam_ctx[g]:
+                ov = rep_pout[tt][0]
+                if ov not in ovs:
+                    ovs.append(ov)
+            for ov in ovs:
+                po = next(rep_pout[tt][1] for tt, _, _, _ in fam_ctx[g]
+                          if rep_pout[tt][0] == ov)
+                rank = rep_meta.get(
+                    next(tt for tt, _, _, _ in fam_ctx[g]
+                         if rep_pout[tt][0] == ov), {}).get("rank", 0)
+                xi = self.ctx["n"] + len(self.xtra)
+                self.xtra.append(xi)
+                self.xtra_rows.append(
+                    ("ind_h", xi, h0 + gi,
+                     list(clusters_of_item.get(("h", g), []))))
+                cop = self.comb_op.get((g, ov))
+                for _ in fsig:
+                    t1p = wallmodel.permute_wall(po, rank, rates1)
+                    t16p = wallmodel.permute_wall(po, rank, rates16)
+                    self.add_op("perm", [xi], t1p, t16p, po * 8.0,
+                                [(cop, (xi,))])
+
+        # ---- final lincomb per output (always present; linear size)
+        self.final_op = {}
+        outs = sorted({ov for ov, _ in rep_pout.values()})
+        for ov in outs:
+            po = next(po for _, (o2, po) in rep_pout.items() if o2 == ov)
+            rank = max(rep_meta.get(t, {}).get("rank", 0)
+                       for t in rep_pout if rep_pout[t][0] == ov)
+            u1 = wallmodel.wall_add_unit(po, rank, rates1)
+            u16 = wallmodel.wall_add_unit(po, rank, rates16)
+            unit = u1
+            s_lc = u1 / u16 if u16 > 0 else 1.0
+            # arg-count linear form (exact, mirrors byte accounting):
+            #   z: (1+nn) per cover var;  h: (1+|fsig|) or 1 per output;
+            #   plain member evals: +1 per r var per non-id member;
+            #   w: -(k-1)(1+m) per cluster
+            size_terms = []   # (var, SECONDS per unit x unit count)
+            for j, (zt, cover, _w, _f) in enumerate(ctx["zvars"]):
+                if rep_pout[zt][0] == ov:
+                    size_terms.append((nx + ny + j,
+                                       u1 * (1 + nn_of(zt))))
+            for gi, g in enumerate(ctx["hvars"]):
+                if not any(rep_pout[tt][0] == ov
+                           for tt, _, _, _ in fam_ctx[g]):
+                    continue
+                fsig = fam_sig.get(g)
+                na = 1 + len(fsig) if fsig is not None else 1
+                size_terms.append((h0 + gi, u1 * na))
+            for (g, t, ci) in [k for k in self.rroot
+                               if rep_pout[k[1]][0] == ov]:
+                if fam_sig.get(g) is None:
+                    meta = rep_meta.get(t)
+                    nnm = sum(1 for _lt, pi in meta["members"][1:]
+                              if not all(p == q for p, q in enumerate(pi))
+                              ) if meta else 0
+                    if nnm:
+                        size_terms.append(
+                            (r0 + ctx["r_idx"][(g, t, ci)], u1 * nnm))
+            for ci, (ks, _sv, _sw, ov2, sig, _po, _r) in \
+                    enumerate(ctx["clusters"]):
+                if ov2 == ov:
+                    size_terms.append(
+                        (w0 + ci, -u1 * ((len(ks) - 1) * (1 + len(sig)))))
+            deps = []
+            for (t, cj), rid in self.zroot.items():
+                if rep_pout[t][0] == ov:
+                    deps.append((rid, (nx + ny + cj,)))
+            for (g, o2), cid in self.comb_op.items():
+                if o2 == ov:
+                    deps.append((cid, (h0 + ctx["h_idx"][g],)))
+            for ci2, wid in self.w_op.items():
+                if ctx["clusters"][ci2][3] == ov:
+                    deps.append((wid, (w0 + ci2,)))
+            # permutes and plain evals of this output
+            for oi, o in enumerate(self.ops):
+                if o["kind"] == "perm":
+                    deps.append((oi, (o["pres"][0],)))
+            fid = self.add_op("final", [], 0.0, 0.0, po * 8.0, deps,
+                              size_terms=size_terms, size_const=unit,
+                              size_s=s_lc)
+            self.final_op[ov] = fid
+        self.base_n = self.ctx["n"]
+        self.n_xtra = len(self.xtra)
+
+    # ----------------------------- solve
+    def solve(self):
+        ctx = self.ctx
+        n0 = self.base_n
+        nX = n0 + self.n_xtra
+        model = cp_model.CpModel()
+        X = [model.new_bool_var(f"X{i}") for i in range(nX)]
+
+        # structure rows (1:1 transcription of the lattice ILP)
+        A = ctx["A_csr"] if "A_csr" in ctx else None
+        import scipy.sparse as sp
+        rows = ctx["rows"]
+        for rmat, lo, hi in zip(rows, ctx["lb"], ctx["ub"]):
+            coo = sp.coo_matrix(rmat)
+            expr = sum(int(round(v)) * X[j] for j, v in zip(coo.col,
+                                                            coo.data))
+            if lo > -np.inf:
+                model.add(expr >= int(round(lo)))
+            if hi < np.inf:
+                model.add(expr <= int(round(hi)))
+        # xtra indicator channeling rows
+        for rec in self.xtra_rows:
+            if rec[0] == "ind_z":
+                _t, xi, t, wcis = rec
+                zvars = [nx_j for nx_j in ()]  # placeholder
+                zsum = sum(X[ctx["nx"] + ctx["ny"] + j]
+                           for j, (zt, _c, _w, _f)
+                           in enumerate(ctx["zvars"]) if zt == t)
+                model.add(X[xi] <= zsum)
+                for wci in wcis:
+                    model.add(X[xi] + X[ctx["w0"] + wci] <= 1)
+                model.add(X[xi] >= zsum - sum(X[ctx["w0"] + wci]
+                                              for wci in wcis))
+            else:
+                _t, xi, hidx, wcis = rec
+                model.add(X[xi] <= X[hidx])
+                for wci in wcis:
+                    model.add(X[xi] + X[ctx["w0"] + wci] <= 1)
+                model.add(X[xi] >= X[hidx] - sum(X[ctx["w0"] + wci]
+                                                 for wci in wcis))
+        # FLOP cap (Axis-1)
+        if self.cap is not None:
+            model.add(sum(int(ctx["cf"][j]) * X[j] for j in range(n0))
+                      <= int(self.cap))
+
+        # ---- scheduling layer
+        nops = len(self.ops)
+        horizon = int(sum(max(o["t1"], 1e-9) for o in self.ops)
+                      * SCALE) + 10
+        starts = []
+        ends = []
+        pres_b = []
+        tivs, tdem = [], []
+        self._qsel_vars = {}
+        for oi, o in enumerate(self.ops):
+            pres = model.new_bool_var(f"p{oi}")
+            if o["pres"]:
+                model.add_multiplication_equality(
+                    pres, [X[i] for i in o["pres"]])
+            else:
+                model.add(pres == 1)
+            pres_b.append(pres)
+            s = model.new_int_var(0, horizon, f"s{oi}")
+            e = model.new_int_var(0, horizon, f"e{oi}")
+            starts.append(s)
+            ends.append(e)
+            model.add(s == 0).only_enforce_if(~pres)
+            model.add(e == 0).only_enforce_if(~pres)
+            if o["size_terms"] is not None:
+                # linear-size op (S-sum / final lincomb): duration =
+                # (const + sum c_v X_v) / throughput(s_lc, q), rounded
+                # per term — per-quota optional intervals share s/e.
+                s_lc = o["size_s"]
+                qs = self.quotas(1.0, 1.0 / s_lc if s_lc else 1.0)
+                qsel = []
+                for q in qs:
+                    thr = proto.bsp_throughput(s_lc, q, self.curve)
+                    cq = max(0, int(round(o["size_const"] / thr
+                                          * SCALE)))
+                    terms_q = [(v, max(1, int(round(c / thr * SCALE))))
+                               for v, c in o["size_terms"]]
+                    sz = model.new_int_var(0, horizon, f"sz{oi}_{q}")
+                    model.add(sz == cp_model.LinearExpr.weighted_sum(
+                        [X[v] for v, _cc in terms_q],
+                        [cc for _v, cc in terms_q]) + cq)
+                    xq = model.new_bool_var(f"q{oi}_{q}")
+                    iv = model.new_optional_interval_var(
+                        s, sz, e, xq, f"iv{oi}_{q}")
+                    tivs.append(iv)
+                    tdem.append(q)
+                    qsel.append((xq, sz))
+                self._qsel_vars[oi] = [(xq, q, None)
+                                       for (xq, _), q in
+                                       zip(qsel, qs)]
+                model.add(sum(xq for xq, _ in qsel) == pres)
+                # end = start + active duration: enforced by the active
+                # optional interval itself (they share s and e)
+            elif o["fq"] is not None:
+                q = o["fq"]
+                d = self.dur_q(o["t1"], o["t16"], q)
+                iv = model.new_optional_interval_var(
+                    s, d, e, pres, f"iv{oi}")
+                tivs.append(iv)
+                tdem.append(q)
+            else:
+                qs = self.quotas(o["t1"], o["t16"])
+                qsel = []
+                for q in qs:
+                    xq = model.new_bool_var(f"q{oi}_{q}")
+                    d = self.dur_q(o["t1"], o["t16"], q)
+                    iv = model.new_optional_interval_var(
+                        s, d, s + d, xq, f"iv{oi}_{q}")
+                    tivs.append(iv)
+                    tdem.append(q)
+                    qsel.append((xq, q, d))
+                self._qsel_vars[oi] = qsel
+                model.add(sum(xq for xq, _, _ in qsel) == pres)
+                model.add(e == s + sum(xq * d for xq, _, d in qsel))
+        # conditional precedence
+        for oi, o in enumerate(self.ops):
+            for (dep, cond) in o["deps"]:
+                lits = [pres_b[oi], pres_b[dep]] + [X[c] for c in cond]
+                model.add(ends[dep] <= starts[oi]).only_enforce_if(lits)
+        # threads
+        model.add_cumulative(tivs, tdem, P)
+        # memory: value of op oi live [end, death), presence pres
+        if self.memory:
+            consumers = defaultdict(list)
+            for oi, o in enumerate(self.ops):
+                for (dep, _cond) in o["deps"]:
+                    consumers[dep].append(oi)
+            mivs, mdem = [], []
+            C_tmp = model.new_int_var(0, horizon, "Ctmp")
+            for oi, o in enumerate(self.ops):
+                if o["bytes"] <= 0:
+                    continue
+                death = model.new_int_var(0, horizon, f"d{oi}")
+                ends_c = [ends[c] for c in consumers[oi]]
+                model.add_max_equality(death, [ends[oi]] + ends_c)
+                msz = model.new_int_var(0, horizon, f"msz{oi}")
+                model.add(msz == death - ends[oi])
+                miv = model.new_optional_interval_var(
+                    ends[oi], msz, death, pres_b[oi],
+                    f"m{oi}")
+                mivs.append(miv)
+                mdem.append(int(o["bytes"]))
+            resident = int(ctx["resident_bytes"])
+            model.add_cumulative(
+                mivs, mdem,
+                int(ctx["live_const"]) + int(
+                    sum(o["bytes"] for o in self.ops)))
+        # makespan
+        C = model.new_int_var(0, horizon, "C")
+        model.add_max_equality(C, ends)
+        model.minimize(C)
+
+        # steering: structure booleans first, take=1 first; hint = the
+        # serial-objective ILP structure + k* quotas + the post-pass
+        # makespan of the serial structure (recorded steering: seed
+        # with the serial solution — improves fast; proving optimality
+        # still needs the dual bound)
+        model.add_decision_strategy(
+            [X[i] for i in range(n0)], cp_model.CHOOSE_FIRST,
+            cp_model.SELECT_MAX_VALUE)
+        ser = proto.solve_problem(self.problem, self.ext)
+        sol = ser["sol"]
+        hint = np.zeros(n0)
+        for i, s in enumerate(ctx["cand"]):
+            hint[i] = 1 if s in sol["x"] else 0
+        ymap = {(ys, _repr_key(cover)): j
+                for j, (ys, cover, _w, _f) in enumerate(ctx["yvars"])}
+        for j, (ys, cover, _w, _f) in enumerate(ctx["yvars"]):
+            hint[ctx["nx"] + j] = 1 if sol["y"].get(ys) == cover else 0
+        for j, (zt, cover, _w, _f) in enumerate(ctx["zvars"]):
+            hint[ctx["nx"] + ctx["ny"] + j] = \
+                1 if sol["z"].get(zt) == cover else 0
+        for j, g in enumerate(ctx["hvars"]):
+            hint[ctx["h0"] + j] = 1 if g in sol["h"] else 0
+        for j, (g, t, ci) in enumerate(ctx["rvars"]):
+            hint[ctx["r0"] + j] = \
+                1 if sol["r"].get((g, t, ci)) is not None and \
+                sol["r"][(g, t, ci)] == ctx["r_cov"][(g, t)][ci][0] \
+                else 0
+        for ci in range(ctx["nw"]):
+            ks = ctx["clusters"][ci][0]
+            allc = all((idx in sol["z"]) if kind == "z"
+                       else (idx in sol["h"]) for kind, idx in ks)
+            hint[ctx["w0"] + ci] = 1 if allc else 0
+        for i in range(n0):
+            model.add_hint(X[i], int(hint[i]))
+        # quota hints at k* + makespan hint from the post-pass CP-SAT of
+        # the serial structure (the steering's recorded seed)
+        for oi, o in enumerate(self.ops):
+            if oi in self._qsel_vars:
+                s16 = o["t1"] / o["t16"] if o["t16"] > 0 else 1.0
+                kstar = 16 if s16 > 1.0 else 1
+                for xq, q, _d in self._qsel_vars[oi]:
+                    model.add_hint(xq, 1 if q == min(
+                        kstar, max(qq for _, qq, _ in
+                                   self._qsel_vars[oi])) else 0)
+        try:
+            import sched_cpsat as scp
+            prog_ser = proto.emit_global(ser, self.ext)
+            steps, nn, deps, succ, out_b, tb, outputs = \
+                scp.parse_dag(self.problem, prog_ser, self.ext)
+            wallmodel.set_layout_mode("clean_assumed")
+            _t1, _t16 = [], []
+            for i, s_ in enumerate(steps):
+                a, b, _t = scp.step_wall(s_, self.ext, self.rates1,
+                                         self.rates16)
+                _t1.append(a)
+                _t16.append(b)
+            s16 = [_t1[i] / _t16[i] if _t16[i] > 0 else 1.0
+                   for i in range(nn)]
+            from diag_parallel import kstar as _ks
+            kst = [_ks(x) for x in s16]
+            pp = scp.solve_rcpsp(nn, deps, succ, out_b, _t1, s16, kst,
+                                 self.curve, None, None, 60)
+            if pp.get("makespan_s"):
+                model.add_hint(C, int(round(pp["makespan_s"] * SCALE)))
+        except Exception as ex:
+            print("hint: post-pass failed:", ex)
+
+        solver = cp_model.CpSolver()
+        solver.parameters.max_time_in_seconds = self.time_limit
+        solver.parameters.num_workers = (1 if os.environ.get("MONO_DEBUG")
+                                         else 8)
+        st = solver.solve(model)
+        res = {"status": str(st)}
+        if st in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+            res["makespan_s"] = solver.value(C) / SCALE
+            res["bound_s"] = solver.best_objective_bound / SCALE
+            res["chosen"] = [i for i in range(n0)
+                             if solver.value(X[i]) > 0.5]
+            self._sol = (solver, X, pres_b, starts, ends)
+            if os.environ.get("MONO_DEBUG"):
+                ctx2 = self.ctx
+                for oi, o in enumerate(self.ops):
+                    if solver.value(pres_b[oi]) > 0.5:
+                        kind, pv, si, outl = (o.get("src") or
+                                              ("?", -1, -1, ()))
+                        info = ""
+                        if kind in ("y", "y_relay") and pv >= 0:
+                            ys, cover, _w, _f = ctx2["yvars"][pv - ctx2["nx"]]
+                            info = f"sig={str(ys)[:30]} coverblocks={len(cover)}"
+                        elif kind in ("z", "z_relay") and pv >= 0:
+                            zt = ctx2["zvars"][pv - ctx2["nx"] - ctx2["ny"]][0]
+                            info = f"term={zt}"
+                        print(f"  op{oi} {kind:9s} step{si} "
+                              f"start={solver.value(starts[oi])/SCALE:.6f} "
+                              f"end={solver.value(ends[oi])/SCALE:.6f} "
+                              f"deps={sorted(set(d for d,_ in o['deps']))} "
+                              f"{info} out={outl}")
+        return res, solver, X
+
+    # ----------------------------- emit + verify
+    def emit_and_check(self, chosen):
+        ctx = self.ctx
+        nx, ny = ctx["nx"], ctx["ny"]
+        h0, r0 = ctx["h0"], ctx["r0"]
+        cs = set(chosen)
+        sol = {
+            "fam_ctx": ctx["fam_ctx"],
+            "fam_sig": ctx["fam_sig"],
+            "x": {s for i, s in enumerate(ctx["cand"]) if i in cs},
+            "y": {ys: cover for j, (ys, cover, _w, _f)
+                  in enumerate(ctx["yvars"]) if nx + j in cs},
+            "z": {t: cover for j, (t, cover, _w, _f)
+                  in enumerate(ctx["zvars"]) if nx + ny + j in cs},
+            "h": {g for j, g in enumerate(ctx["hvars"]) if h0 + j in cs},
+            "r": {ctx["rvars"][j]: ctx["r_cov"][(g, t)][ci][0]
+                  for j, (g, t, ci) in enumerate(ctx["rvars"])
+                  if r0 + j in cs},
+        }
+        pack = {"sol": sol, "U": ctx["U"], "all_terms": self.bp[
+            "all_terms"], "per_out": self.bp["per_out"]}
+        prog = proto.emit_global(pack, self.ext)
+        return prog
+
+
+def _repr_key(cover):
+    return str(cover)
+
+
+def main():
+    prob_name = sys.argv[1]
+    curve = sys.argv[2] if len(sys.argv) > 2 else "ramp"
+    timelimit = float(sys.argv[3]) if len(sys.argv) > 3 else 600
+    cap_ratio = float(sys.argv[4]) if len(sys.argv) > 4 else 1.05
+    mono = Mono(prob_name, {0: 16, 1: 64}, curve=curve,
+                cap_ratio=cap_ratio, time_limit=timelimit)
+    print(f"ops: {len(mono.ops)}, base vars: {mono.base_n}, "
+          f"xtra indicators: {mono.n_xtra}")
+    res, solver, X = mono.solve()
+    print(f"status {res['status']}")
+    if "makespan_s" in res:
+        print(f"makespan {res['makespan_s']:.6f}s "
+              f"(bound {res['bound_s']:.6f}s)")
+        prog = mono.emit_and_check(res["chosen"])
+        cpath = os.path.join(HERE, "out",
+                             f"{prob_name}_mono_{curve}.json")
+        json.dump(prog, open(cpath, "w"))
+        ok = harness_check(
+            f"{ROOT}/benches/chemistry/{prob_name}.json", cpath)
+        flops = proto.price_candidate(prog, {0: 16, 1: 64})
+        tr, _, _ = proto.traffic_candidate(prog, {0: 16, 1: 64})
+        print(f"oracle {ok}  flops {flops} "
+              f"(ratio {flops/mono.grist_flops:.4f}, cap "
+              f"{mono.cap:.4g})  traffic {tr/2**20:.1f}MB")
+        # consistency gate: post-pass CP-SAT of the SAME emitted DAG —
+        # the monolith's internal makespan must not beat the true
+        # optimum of its own structure (a lower monolith value = a
+        # model leak; the relay/edge lessons of the mp3 debug cycle)
+        import sched_cpsat as scp
+        from diag_parallel import kstar as _ks
+        steps, nn, deps, succ, out_b, tb, outputs = scp.parse_dag(
+            mono.problem, prog, mono.ext)
+        wallmodel.set_layout_mode("clean_assumed")
+        _t1, _t16 = [], []
+        for i, s_ in enumerate(steps):
+            a, b, _t = scp.step_wall(s_, mono.ext, mono.rates1,
+                                     mono.rates16)
+            _t1.append(a)
+            _t16.append(b)
+        s16 = [_t1[i] / _t16[i] if _t16[i] > 0 else 1.0
+               for i in range(nn)]
+        pp = scp.solve_rcpsp(nn, deps, succ, out_b, _t1, s16,
+                             [_ks(x) for x in s16], curve, None, None,
+                             120)
+        print(f"post-pass of emitted DAG: {pp.get('makespan_s'):.6f}s "
+              f"({pp['status']})  vs monolith {res['makespan_s']:.6f}s "
+              f"-> ratio {res['makespan_s']/pp.get('makespan_s'):.4f} "
+              f"(<1.0 would be a model leak)")
+
+
+if __name__ == "__main__":
+    main()
