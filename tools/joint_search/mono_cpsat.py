@@ -322,7 +322,7 @@ class Mono:
                     size_terms=size_terms,
                     size_const=0.0,  # lincomb_wall's per-input share
                     # already includes the output write — no const
-                    size_s=s_lc)
+                    size_s=s_lc, src=("S", gi, ov))
                 # combine: exact per-step pricing (set-based) — the
                 # GEMM-rate formula misprices reduce-class combines
                 # (measured: 0.03us vs 0.5us on mp3's energy combine)
@@ -350,7 +350,7 @@ class Mono:
                     for (yj, rid) in self.yroots_of_sig.get(gsig, []):
                         deps.append((rid, (h0 + gi,)))
                 cid = self.add_op("comb", [h0 + gi], t1c, t16c,
-                                  po * 8.0, deps)
+                                  po * 8.0, deps, src=("comb", gi, ov))
                 self.comb_op[(g, ov)] = cid
             # plain member evals (non-consistent families only)
             if fam_sig.get(g) is None:
@@ -383,9 +383,9 @@ class Mono:
                                 ob = 1
                                 for l in out:
                                     ob *= ext[term["dom"][l]]
-                                ids.append(self.add_op("plain", pres,
-                                                       t1, t16,
-                                                       8.0 * ob, deps))
+                                ids.append(self.add_op(
+                                    "plain", pres, t1, t16, 8.0 * ob,
+                                    deps, src=("plain", rep_pout[tt][0])))
 
         # ---- cluster pre-sums + their orbit permutes
         self.w_op = {}
@@ -408,13 +408,13 @@ class Mono:
                         deps.append((cop, (w0 + ci,
                                            h0 + ctx["h_idx"][idx])))
             wid = self.add_op("wsum", [w0 + ci], u1 * k, u16 * k,
-                              po * 8.0, deps, fixed_quota=1)
+                              po * 8.0, deps)
             self.w_op[ci] = wid
             for _pi, _rho in sig:
                 t1p = wallmodel.permute_wall(po, rank, rates1)
                 t16p = wallmodel.permute_wall(po, rank, rates16)
                 self.add_op("wperm", [w0 + ci], t1p, t16p, po * 8.0,
-                            [(wid, ())])
+                            [(wid, ())], src=("wperm", ov))
 
         # ---- unclustered-item permutes with indicator bools
         # indicator xtra bool p: p >= chosen_item - sum(w_c containing)
@@ -453,7 +453,7 @@ class Mono:
                     t16p = wallmodel.permute_wall(po, rank, rates16)
                     self.perm_ind.setdefault(t, []).append(
                         self.add_op("perm", [xi], t1p, t16p, po * 8.0,
-                                    [(rid, (xi,))]))
+                                    [(rid, (xi,))], src=("perm", ov)))
         for gi, g in enumerate(ctx["hvars"]):
             fsig = fam_sig.get(g)
             if not fsig:
@@ -479,7 +479,7 @@ class Mono:
                     t1p = wallmodel.permute_wall(po, rank, rates1)
                     t16p = wallmodel.permute_wall(po, rank, rates16)
                     self.add_op("perm", [xi], t1p, t16p, po * 8.0,
-                                [(cop, (xi,))])
+                                [(cop, (xi,))], src=("perm", ov))
 
         # ---- final lincomb per output (always present; linear size)
         self.final_op = {}
@@ -533,13 +533,16 @@ class Mono:
             for ci2, wid in self.w_op.items():
                 if ctx["clusters"][ci2][3] == ov:
                     deps.append((wid, (w0 + ci2,)))
-            # permutes and plain evals of this output
+            # permutes of THIS output only (over-broad cross-output
+            # deps measured: gated the doubles final on singles
+            # permutes, +74% on adc2); same for plain member evals
             for oi, o in enumerate(self.ops):
-                if o["kind"] == "perm":
+                if o["kind"] in ("perm", "wperm", "plain") and \
+                        o.get("src") and o["src"][1] == ov:
                     deps.append((oi, (o["pres"][0],)))
             fid = self.add_op("final", [], 0.0, 0.0, po * 8.0, deps,
                               size_terms=size_terms, size_const=0.0,
-                              size_s=s_lc)
+                              size_s=s_lc, src=("final", ov))
             self.final_op[ov] = fid
         self.base_n = self.ctx["n"]
         self.n_xtra = len(self.xtra)
@@ -623,7 +626,7 @@ class Mono:
                     thr = proto.bsp_throughput(s_lc, q, self.curve)
                     cq = max(0, int(round(o["size_const"] / thr
                                           * SCALE)))
-                    terms_q = [(v, max(1, int(round(c / thr * SCALE))))
+                    terms_q = [(v, int(round(c / thr * SCALE)))
                                for v, c in o["size_terms"]]
                     sz = model.new_int_var(0, horizon, f"sz{oi}_{q}")
                     model.add(sz == cp_model.LinearExpr.weighted_sum(
@@ -635,8 +638,8 @@ class Mono:
                     tivs.append(iv)
                     tdem.append(q)
                     qsel.append((xq, sz))
-                self._qsel_vars[oi] = [(xq, q, None)
-                                       for (xq, _), q in
+                self._qsel_vars[oi] = [(xq, q, sz)
+                                       for (xq, sz), q in
                                        zip(qsel, qs)]
                 model.add(sum(xq for xq, _ in qsel) == pres)
                 # end = start + active duration: enforced by the active
@@ -794,8 +797,9 @@ class Mono:
                 ctx2 = self.ctx
                 for oi, o in enumerate(self.ops):
                     if solver.value(pres_b[oi]) > 0.5:
-                        kind, pv, si, outl = (o.get("src") or
-                                              ("?", -1, -1, ()))
+                        srct = o.get("src") or ("?", -1, -1, ())
+                        kind, pv, si = srct[0], -1, -1
+                        outl = srct[3] if len(srct) > 3 else srct[1:]
                         info = ""
                         if kind in ("y", "y_relay") and pv >= 0:
                             ys, cover, _w, _f = ctx2["yvars"][pv - ctx2["nx"]]
