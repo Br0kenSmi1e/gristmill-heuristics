@@ -302,8 +302,19 @@ class Mono:
                 membs = [(g2, t, ci)
                          for (g2, t, ci) in self.rroot
                          if g2 == g and rep_pout[t][0] == ov]
+                # per covered rep: 1 + its identity-perm group members
+                # ride the S-sum (B-006); non-identity members are
+                # standalone. Missing the identity riders underpriced
+                # the S-sum (measured: mp3 pinned family, 2 r-vars but
+                # 5 actual args).
+                def n_id(t):
+                    meta = rep_meta.get(t)
+                    if not meta:
+                        return 1
+                    return sum(1 for _lt, pi in meta["members"]
+                               if all(p == q for p, q in enumerate(pi)))
                 size_terms = [(r0 + ctx["r_idx"][(g2, t, ci)],
-                               u1) for (g2, t, ci) in membs]
+                               u1 * n_id(t)) for (g2, t, ci) in membs]
                 deps = [(self.rroot[(g2, t, ci)],
                          (h0 + gi,)) for (g2, t, ci) in membs]
                 sid = self.add_op(

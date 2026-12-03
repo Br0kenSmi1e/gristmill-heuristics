@@ -2725,11 +2725,26 @@ def emit_global(solpack, ext):
                         sum_coeffs.append(terms[t]["coeff"]
                                           * s_g * s_rest)
                     else:
-                        s_g_m, s_rest_m = member_instance_signs(
-                            terms[t], len(rentry[1]), gsig, r)
+                        # B-011: identity-perm members ride the rep's
+                        # rest value; the whole-term orbit sign ratio
+                        # (tsigns[t]*tsigns[rep]) is the ENTIRE correct
+                        # folding — the per-instance sign factors
+                        # (s_g_m, s_rest_m, s_rest_rep_written)
+                        # double-count and misflip. Measured: h1 wants
+                        # s_orbit alone (s_rest_rep_written=+1 there,
+                        # -1 in h2), h2's t4 has s_rest_m=-1 with truth
+                        # +1/4; only the pure s_orbit formula matches
+                        # both fixtures and the serial path's verified
+                        # c_eff computation.
+                        s_orbit = tsigns[t] * tsigns[local_rep]
+                        if os.environ.get("JS_DEBUG_SIGNS"):
+                            print(f"[signs] fam member t={t} "
+                                  f"rep={local_rep}: coeff={terms[t]['coeff']} "
+                                  f"s_orbit={s_orbit} s_rest={s_rest}",
+                                  file=sys.stderr)
                         sum_coeffs.append(terms[t]["coeff"]
-                                          * s_g_m * s_rest_m
-                                          * s_rest_rep_written * s_rest)
+                                          * s_orbit
+                                          * s_rest)
             vid = len(values)
             values.append({"LinComb": {
                 "coeff": [[c.numerator, c.denominator] for c in sum_coeffs],

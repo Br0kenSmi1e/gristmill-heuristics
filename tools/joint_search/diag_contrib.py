@@ -147,13 +147,45 @@ def main():
     prob = json.load(open(sys.argv[1]))
     prog = json.load(open(sys.argv[2]))
     sizes = prob["sizes"]
+    if len(sys.argv) > 3:   # optional small-size override, e.g. 0=3,1=5
+        sizes = dict(p.split("=") for p in sys.argv[3].split(","))
+        sizes = {k: int(v) for k, v in sizes.items()}
     blocks = make_tensors(prob, sizes, extra_programs=[prog])
 
-    # true terms
-    terms = []
-    for v in prob["reference"]["values"]:
+    # true terms: evaluate the reference program IN ORDER (nested
+    # LinComb-in-product references need vals threading — the mp3
+    # reference nests V11 = T3.(V0+V1+V2)-style), then take per-term
+    # contributions of the output: LinComb output -> per-arg terms;
+    # Einsum output with a LinComb arg -> distribute over its args.
+    refvals = {}
+    for i, v in enumerate(prob["reference"]["values"]):
         if "Einsum" in v:
-            terms.append(eval_einsum(v["Einsum"], {}, blocks))
+            refvals[i] = eval_einsum(v["Einsum"], refvals, blocks)
+        else:
+            d = v["LinComb"]
+            acc = None
+            for cf, a, inp in zip(d["coeff"], d["args"],
+                                  d["code"]["inputs"]):
+                t = refvals[a["Value"]]
+                out = d["code"]["output"]
+                if list(inp) != list(out):
+                    perm = [inp.index(l) for l in out]
+                    t = np.transpose(t, perm)
+                acc = float(Fraction(*cf)) * t if acc is None \
+                    else acc + float(Fraction(*cf)) * t
+            refvals[i] = acc
+    ref = prob["reference"]
+    outvid = ref["outputs"][0]
+    outv = ref["values"][outvid]
+    terms = []
+    if "LinComb" in outv:
+        d = outv["LinComb"]
+        for cf, a in zip(d["coeff"], d["args"]):
+            terms.append(float(Fraction(*cf)) * refvals[a["Value"]])
+    else:
+        # Einsum output: distribute over LinComb args one level down
+        d = outv["Einsum"]
+        terms.append(eval_einsum(d, refvals, blocks))
     true_total = sum(terms)
 
     vals = eval_program(prog, blocks)

@@ -3,6 +3,33 @@
 One entry per bug: symptom, mechanism (verified BEFORE fix), exposing
 fixture, fix, regression pointer. CLOSED entries kept for audit.
 
+## B-011 family-covered emission gap exposed by the monolith [OPEN]
+- symptom: an ILP-feasible structure (all structure rows satisfied —
+  verified row-by-row) emits a program failing truthmill::verify on
+  mp3. Exposed by the C-021 monolith exploring structures the serial
+  objective never picks (mp3's serial optimum uses no families).
+- structure class: family covers reps 0,1 (r vars for members 0,1),
+  term-2 rep z-covered with a two-block cover whose blocks share one
+  sig. Emitted program: fixtures/mp3_mono_bad_program.json (chosen
+  vars: fixtures/mp3_mono_bad_chosen.json). S-sum op has 5 args with
+  mixed-sign coeffs [1/8, 1/4, -1/4, -1/4, 1/4] over terms {0..4} —
+  count is consistent (rep0 rest + rep1 rest + 3 identity members).
+- mechanism: VERIFIED numerically (canonical-frame rest comparison):
+  the four identity-perm members of mp3's group [1,2,3,4] have rests
+  EQUAL to the rep's canonical rest (diff ~1e-16, no sign flips), so
+  the correct S-sum member coeffs are all +1/4; the emitted program
+  wrote [1/4, -1/4, -1/4, 1/4] — terms 2,3 flipped wrongly. The bug is
+  in the family member-sign folding: member_instance_signs (s_g_m,
+  s_rest_m) x rep's rest block signs disagrees with the verified
+  ungrouped folding (tsigns[t]*tsigns[rep] — which computes +1/4 and
+  passes the oracle on the serial path). Zone: member_instance_signs'
+- reproduction: mono_cpsat.py mp3 ramp (non-deterministic incumbent —
+  trial loop catches it within ~3 short solves); program + chosen vars
+  in the fixtures above.
+- impact: the serial battery is green (the serial objective never
+  picks this class on mp3) — latent. Blocks trusting the monolith's
+  off-objective structures until fixed.
+
 ## B-010 family costs priced over candidate members, not chosen [CLOSED]
 - symptom: found by the C-020 byte-traffic self-check (hard gate):
   ILP byte accounting vs emitted candidate traffic mismatched on ccsd
