@@ -309,7 +309,8 @@ class Mono:
                 sid = self.add_op(
                     "S", [h0 + gi], 0.0, 0.0, p_add * 8.0, deps,
                     size_terms=size_terms,
-                    size_const=u1,   # the output write share
+                    size_const=0.0,  # lincomb_wall's per-input share
+                    # already includes the output write — no const
                     size_s=s_lc)
                 # combine: exact per-step pricing (set-based) — the
                 # GEMM-rate formula misprices reduce-class combines
@@ -526,14 +527,14 @@ class Mono:
                 if o["kind"] == "perm":
                     deps.append((oi, (o["pres"][0],)))
             fid = self.add_op("final", [], 0.0, 0.0, po * 8.0, deps,
-                              size_terms=size_terms, size_const=unit,
+                              size_terms=size_terms, size_const=0.0,
                               size_s=s_lc)
             self.final_op[ov] = fid
         self.base_n = self.ctx["n"]
         self.n_xtra = len(self.xtra)
 
     # ----------------------------- solve
-    def solve(self):
+    def solve(self, fix_structure=False):
         ctx = self.ctx
         n0 = self.base_n
         nX = n0 + self.n_xtra
@@ -651,14 +652,16 @@ class Mono:
                 model.add(sum(xq for xq, _, _ in qsel) == pres)
                 model.add(e == s + sum(xq * d for xq, _, d in qsel))
         # conditional precedence
-        for oi, o in enumerate(self.ops):
-            for (dep, cond) in o["deps"]:
-                lits = [pres_b[oi], pres_b[dep]] + [X[c] for c in cond]
-                model.add(ends[dep] <= starts[oi]).only_enforce_if(lits)
+        if not os.environ.get("MONO_NOPREC"):
+            for oi, o in enumerate(self.ops):
+                for (dep, cond) in o["deps"]:
+                    lits = [pres_b[oi], pres_b[dep]] + [X[c] for c in cond]
+                    model.add(ends[dep] <= starts[oi]).only_enforce_if(lits)
         # threads
-        model.add_cumulative(tivs, tdem, P)
+        if not os.environ.get("MONO_NOTHREADS"):
+            model.add_cumulative(tivs, tdem, P)
         # memory: value of op oi live [end, death), presence pres
-        if self.memory:
+        if self.memory and not os.environ.get("MONO_NOMEM"):
             consumers = defaultdict(list)
             for oi, o in enumerate(self.ops):
                 for (dep, _cond) in o["deps"]:
@@ -720,8 +723,17 @@ class Mono:
             allc = all((idx in sol["z"]) if kind == "z"
                        else (idx in sol["h"]) for kind, idx in ks)
             hint[ctx["w0"] + ci] = 1 if allc else 0
+        # s_sigma linkage vars: set iff a family with that sigma chosen
+        # (the h <= s row; missing these made the fixed-serial-structure
+        # test infeasible — measured)
+        for j, g in enumerate(ctx["hvars"]):
+            if g in sol["h"]:
+                hint[ctx["s0"] + ctx["s_idx"][ctx["fam_sigma"][g]]] = 1
         for i in range(n0):
             model.add_hint(X[i], int(hint[i]))
+        if os.environ.get("MONO_FIX_STRUCTURE"):
+            for i in range(n0):
+                model.add(X[i] == int(hint[i]))
         # quota hints at k* + makespan hint from the post-pass CP-SAT of
         # the serial structure (the steering's recorded seed)
         for oi, o in enumerate(self.ops):
