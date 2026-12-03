@@ -106,13 +106,30 @@ landed classes.
   REFERENCE IMPLEMENTATION (read first): the gristmill-rewrites
   Rust kernel — https://github.com/Br0kenSmi1e/gristmill-rewrites —
   src/biclique/: graph.rs (term bipartitions interned by GraphKey
-  (left_exts, right_exts, contracted) — the hash-grouped graph
+  (left_exts, right_exts, contracted) — hash-grouped graph
   construction), search.rs (maximal weighted rank-one biclique
-  enumeration, BK-style expand), mod.rs (BicliqueSpace: snapshot()
-  candidates + select(candidate, left_mask, right_mask) — the exact
-  mask-selection interface this design adopts). The harness links
-  this crate as gristmill_rewrites; its candidates are the layer-1
-  objects of the hierarchy.
+  enumeration, BK-style backtracking expand WITHIN each grouped
+  graph), mod.rs (BicliqueSpace: snapshot() candidates +
+  select(candidate, left_mask, right_mask) — the exact mask-selection
+  interface this design adopts). The harness links this crate as
+  gristmill_rewrites; its candidates are the layer-1 objects of the
+  hierarchy.
+  BK CLARIFICATION (do not misread "NOT raw BK"): the kernel's
+  design is BOTH — hash-grouped graph construction AND BK-style
+  search inside each group; they are complementary, not alternatives.
+  The prohibition is only on enumerating maximal bicliques over the
+  RAW ungrouped graph (F-005: exponential count, CCSD 63 terms,
+  >400 s). Two roles where each engine wins: complete-universe
+  generation forbids saving-based pruning (a locally unprofitable
+  biclique can be globally optimal in combination — that is the
+  entire premise of joint selection); BK with branch-and-bound is
+  the right engine for greedy best-first search AND for lazy
+  layer-2 expansion under activated masks.
+  ADDITIVE LAYER IS MANDATORY: phase 1 keeps the current family
+  machinery (h/r/s/w) — do NOT build a sharing-only monolith; the
+  additive (cofactor) layer is where most real wins come from
+  (C-004/005/006/012/016 lineage). Phase 2 replaces it with the
+  mask hierarchy, not removes it.
   STANDING RULES as usual (battery, oracle-verify any emitted
   candidate, load guard, no mainline edits); record trial lines per
   gate outcome.
