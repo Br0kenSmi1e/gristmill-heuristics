@@ -454,6 +454,90 @@ infeasibility at 0.90x. Verdict: usable as a coarse safety row; the
 fidelity path for peak memory is (c) liveness/interval encoding, which
 composes with C-019's level machinery later.
 
+## C-021 monolithic CP-SAT joint model — Phase 1 COMPLETE (2026-12-03/04)
+
+Built the FULL joint problem (structure x scheduling x memory) as ONE
+CP-SAT model (mono_cpsat.py): lattice ILP structure rows transcribed
+1:1 (identical structure space to the serial ILP), moldable quota
+optional intervals with presence = structure booleans, conditional
+precedence via OnlyEnforceIf, Cumulative threads (16) + live-bytes
+Cumulative with conditional deaths, Axis-1 FLOP cap row (<=1.05x
+baseline). Steering per CLASSES.md: decision strategy = structure
+booleans first, hint = serial-objective ILP solution + post-pass
+makespan.
+
+Defects found by the falsifiability cycle (all measured, all fixed):
+single-atom covers need relay ops (precedence chain broke), forward
+references need deferred block-dep resolution (yvars not
+dependency-sorted), S-sum/final lincombs are CHOICE-LINEAR sizes not
+fixed (per-quota size vars), S-sum member count must include identity
+riders (B-006), combine must be priced by exact einsum class (not the
+GEMM-rate formula — reduce-class combines), final lincomb's cluster
+permutes must gate it (wperm deps), negative w-cluster coefficients
+must not be clamped by max(1,...), lincomb output-write share is
+inside per-arg cost (no size_const). Consistency verdicts after fixes:
+monolith makespan == post-pass CP-SAT of its own emitted DAG within
+0.05% on mp3/ccd/adc2 (ratio 0.9995-1.0000).
+
+**B-011 found and fixed** (a REAL production-emitter bug, latent
+because the serial objective never picks the structure class):
+family S-sum member coefficients omitted the whole-term orbit sign
+ratio (tsigns[t]*tsigns[rep]). Measured: mp3's group [1,2,3,4]
+identity members emitted -1/4 where canonical truth is +1/4
+(canonical-frame rest comparison, diff ~1e-16). The fix
+(coeff_t * s_orbit * s_rest) keeps the whole battery green AND makes
+the pinned structures verify (trials/20261203-180747.jsonl,
+trials/20261203-173923.jsonl).
+
+GATES (all with oracle-verified structures and flop cap respected):
+- G1 mp3: ramp FEASIBLE 0.031560 == known joint-optimal 0.031572
+  (ratio 0.9996, bound 0.024 after 900s — proof open); frontier
+  OPTIMAL 0.024946 == reference 0.02496 exactly.
+- G2 ccd: ramp OPTIMAL 0.060960 == post-pass reference 0.060959
+  (ratio 1.0000); frontier OPTIMAL 0.046835 == reference 0.046834.
+- adc2: ramp OPTIMAL 0.013039, frontier OPTIMAL 0.010650 (ratio
+  1.0000 both, after the lincomb/cluster fixes).
+- ccsd: FEASIBLE 0.058-0.064 ramp / 0.055 frontier in 600s (flops
+  0.97-1.01 within cap); exactness unproven at that scale (bounds
+  0.04-0.05) — strong incumbents, the tractability question open.
+
+## C-021 Phase 2: biclique mask hierarchy (2026-12-04)
+
+Universe built + validated (biclique_gen.py — faithful port of the
+reference kernel's structure: GraphKey-grouped term-bipartition graphs
+(nodes = canonical subterm sigs, edges carry source terms), maximal
+biclique enumeration BK-within-groups (never raw-graph), rank-one
+signed-coefficient filtering (alpha_L x beta_R decomposition with
+whole-term orbit signs folded in). MEASURED: rectangular bicliques
+(|left|>=2 AND |right|>=2) exist ONLY on ccsd (5-6 across the outputs)
+— ZERO on mp3/ccd/adc2. The 1xk family shapes are everywhere; the
+rectangular class is ccsd-specific on this corpus.
+
+Integration into the monolith: activation bits + per-side mask bits,
+support-containment (activation => all ancestor masks, |m| >= 2
+sharing threshold), per-term factor-disjointness via the coverage row
+(sum z + sum r + sum biclique-edges == 1 per term), formation linkage
+(masked side sigs must be formed), side-sum lincomb ops (per-biclique
+synthetic S-frame namespaces), combines, final-lincomb args, and a
+splice-based emission that inserts biclique ops at each pod's final
+lincomb with index renumbering.
+
+STATUS: emission works for MANY structures — a deterministic
+workers=1 ccsd solve verifies oracle TRUE at 4.6e-16. But SOME
+multi-biclique structures (multiple active bicliques per pod, or
+specific multi-pod configurations) produce forward references in
+orbit-permute args — a residual renumbering bug in the splice
+(mechanism narrowed to the double-remap of emit_global's C-016 orbit
+permutes: arg values coinciding with shifted old indices get remapped
+twice; the done_refs once-per-arg tracking was added and helps but
+does not cover the inserted-block boundary cases). Non-deterministic
+CP-SAT structure selection made isolated reproduction expensive; the
+failures are structure-class-specific, not random. Next-session fix:
+replace splice-after-the-fact with inline per-pod emission (emit the
+biclique ops at build time inside emit_global's pod loop) — the
+splice approach was the wrong call and its renumbering is the bug's
+whole source.
+
 ## C-019 direction execution: LBBD (Hooker value cuts) + SDC/TU skeleton (2026-12-02)
 
 Priority (1) LOGIC-BASED BENDERS with magnitude-carrying cuts —

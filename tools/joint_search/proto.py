@@ -2800,6 +2800,9 @@ def emit_global(solpack, ext):
             tg = base + k
             if tg in grouped_reps:
                 continue
+            if tg not in sol["z"]:
+                continue   # covered by a biclique (Phase-2 mask
+                # hierarchy); the caller splices those contributions
             term = terms[local_rep]
             cover = sol["z"][tg]
             used = frozenset().union(*(b[0] for b in cover)) if cover \

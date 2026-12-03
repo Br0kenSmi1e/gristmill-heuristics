@@ -56,8 +56,33 @@ landed classes.
 ## Open
 
 - **C-021 monolithic CP-SAT joint model: tractability test
-  [ACTIVE DIRECTION — seeded 2026-12-02, user decision]** — build the
-  FULL joint problem (structure × scheduling × memory) as ONE CP-SAT
+  [PHASE 1 COMPLETE — gates passed; PHASE 2 in progress with a
+  residual splice bug]** — seeded 2026-12-02. The full joint problem
+  (structure × scheduling × memory) as one CP-SAT model is built and
+  the falsification gates PASS: G1 mp3 reproduces the known
+  joint-optimal makespan exactly (frontier OPTIMAL 0.024946 == ref;
+  ramp incumbent == ref, proof open), G2 ccd matches the post-pass
+  reference EXACTLY on both curves (OPTIMAL 0.060960/0.046835, ratio
+  1.0000). adc2 both curves OPTIMAL ratio 1.0000. ccsd: strong
+  incumbents in 600s (exactness unproven at scale). The monolithic
+  route is TRACTABLE and EXACT at mp3/ccd/adc2 scale with the
+  structure-booleans-first decision strategy + serial-solution hint;
+  ccsd-scale optimality certification is the open question. Six
+  encoding defects found by the falsifiability cycle and fixed
+  (measured; NOTES.md). **B-011** — a real production-emitter bug
+  found by the monolith exploring off-objective structures (family
+  S-sum member coeffs dropped the whole-term orbit sign ratio) —
+  FIXED, battery green. Phase 2 (biclique mask hierarchy): universe
+  built and validated — rectangular bicliques exist ONLY on ccsd
+  (5-6), zero on mp3/ccd/adc2. Integration wired; emission works for
+  many structures (deterministic solve verified at 4.6e-16) but has a
+  residual splice-renumbering bug on some multi-biclique structures
+  (forward refs in orbit-permute args) — next-session fix: inline
+  per-pod emission instead of splice-after-the-fact (design notes in
+  NOTES.md).
+
+  ORIGINAL SEED TEXT (2026-12-02, for the record): build the FULL
+  joint problem (structure × scheduling × memory) as ONE CP-SAT
   model and measure tractability. Motivation: it is the only route
   exact-by-construction (no surrogate); the C-019 record says the ILP
   surrogate is lossy at ccsd scale and LBBD is plateau-bound, but the

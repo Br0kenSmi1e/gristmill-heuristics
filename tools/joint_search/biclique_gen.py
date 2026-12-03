@@ -65,6 +65,8 @@ def build_layer1(terms, ext):
     """
     # build per-graph edge tables
     graphs = {}
+    key_ids_map = {}
+    rens = {}
     for t, term in enumerate(terms):
         n = len(term["factors"])
         for left, right in term_bipartitions(term):
@@ -76,11 +78,16 @@ def build_layer1(terms, ext):
             contracted = (left_labs & right_labs) - out_labs
             left_free = (left_labs & (right_labs | out_labs))
             right_free = (right_labs & (left_labs | out_labs))
-            lsig, _lren, _lsgn = side_sig(left_facs, term, left_free)
-            rsig, _rren, _rsgn = side_sig(right_facs, term, right_free)
+            lsig, lren, _lsgn = side_sig(left_facs, term, left_free)
+            rsig, rren, _rsgn = side_sig(right_facs, term, right_free)
             key = (tuple(sorted(term["dom"][l] for l in left_free)),
                    tuple(sorted(term["dom"][l] for l in right_free)),
                    tuple(sorted(term["dom"][l] for l in contracted)))
+            rens.setdefault((key, "L", lsig), lren)
+            rens.setdefault((key, "R", rsig), rren)
+            key_ids_map[key] = (tuple(sorted(left_free)),
+                                tuple(sorted(right_free)),
+                                tuple(sorted(contracted)))
             gph = graphs.setdefault(key, {"left": {}, "right": {},
                                           "edges": defaultdict(
                                               lambda: {"terms": set(),
@@ -108,53 +115,64 @@ def build_layer1(terms, ext):
         for (li, ri) in g["edges"]:
             adj[("L", li)].add(("R", ri))
             adj[("R", ri)].add(("L", li))
+        # whole-term orbit signs for the lincomb folding: the written
+        # term = sign_t x (canonL x canonR) as output-space values
+        # (canon(term) == canonL x canonR as multisets)
+        st = {}
+        for t, term in enumerate(terms):
+            st[t] = proto.canon_full(term["factors"], term["dom"],
+                                     set(range(term["rank"])))[2]
+        edge_map = {}
+        for (li, ri), e in g["edges"].items():
+            for t in e["terms"]:
+                edge_map[(li, ri, t)] = e["coeff"] * st[t]
         for bl, br in _maximal_bicliques(L, R, adj):
             bl, br = sorted(bl), sorted(br)
             if len(bl) < 2 and len(br) < 2:
                 continue
-            terms_cov = set()
-            for li in bl:
-                for ri in br:
-                    e = g["edges"].get((li, ri))
-                    if e:
-                        terms_cov |= e["terms"]
-            # rank-one consistency: term coeffs must decompose as
-            # coeff(li,ri) = alpha_L(li) * beta_R(ri) over the biclique
-            # (the reference kernel's normalize step); keep only
-            # consistent bicliques and store the deltas for emission.
-            edges_cov = [(li, ri, g["edges"][(li, ri)]["coeff"])
+            # rank-one consistency over SIGNED edge coeffs:
+            # sc(li,ri,t) = alpha_L(li) * beta_R(ri) for every covered
+            # edge (the reference kernel's normalize step, generalized
+            # to signed coeffs)
+            edges_cov = [(li, ri, t, edge_map[(li, ri, t)])
                          for li in bl for ri in br
-                         if (li, ri) in g["edges"]]
+                         for t in sorted(g["edges"].get((li, ri),
+                                                        {"terms": ()})["terms"])]
+            if not edges_cov:
+                continue
             al = {bl[0]: 1}
             ok = True
-            for li in bl:
-                base = next((c for l2, r2, c in edges_cov if l2 == li),
-                            None)
-                if base is None:
+            for li in bl[1:]:
+                base = next((sc for l2, r2, t2, sc in edges_cov
+                             if l2 == li), None)
+                ref = next((sc for l2, r2, t2, sc in edges_cov
+                            if l2 == bl[0]), None)
+                if base is None or ref in (None, 0) or base % ref != 0:
                     ok = False
                     break
-                if li != bl[0]:
-                    al[li] = base / edges_cov[0][2] if \
-                        edges_cov[0][2] else None
+                al[li] = base // ref
             bratios = {}
-            for ri in br:
-                base = next((c for l2, r2, c in edges_cov if r2 == ri),
-                            None)
-                if base is None:
-                    ok = False
-                    break
-                bratios[ri] = base
             if ok:
-                for li, ri, c in edges_cov:
-                    if c != al[li] * bratios[ri]:
+                for ri in br:
+                    base = next((sc for l2, r2, t2, sc in edges_cov
+                                 if r2 == ri), None)
+                    if base is None:
+                        ok = False
+                        break
+                    bratios[ri] = base
+            if ok:
+                for li, ri, t, sc in edges_cov:
+                    if sc != al[li] * bratios[ri]:
                         ok = False
                         break
             if not ok:
                 continue   # not rank-one decomposable — skip
+            terms_cov = sorted({t for _, _, t, _ in edges_cov})
             bicliques.append({"key": key, "left": bl, "right": br,
                               "terms": terms_cov, "graph": g,
-                              "alpha": al, "beta": bratios})
-    return graphs, bicliques
+                              "alpha": al, "beta": bratios,
+                              "edges": edges_cov})
+    return graphs, bicliques, key_ids_map, rens
 
 
 def _maximal_bicliques(L, R, adj):
@@ -199,7 +217,7 @@ def main():
         for pod in bp["per_out"]:
             terms = [bp["all_terms"][pod["rep_base"] + k]
                      for k in range(len(pod["groups"]))]
-            graphs, bicliques = build_layer1(terms, {0: 16, 1: 64})
+            graphs, bicliques, _kids, _rens = build_layer1(terms, {0: 16, 1: 64})
             rect = [b for b in bicliques
                     if len(b["left"]) >= 2 and len(b["right"]) >= 2]
             print(f"{p}/out{pod['ov']}: {len(terms)} terms -> "
