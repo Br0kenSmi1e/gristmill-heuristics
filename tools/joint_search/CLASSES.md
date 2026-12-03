@@ -103,6 +103,16 @@ landed classes.
   factor-disjointness, prices linear in mask bits. This subsumes
   C-004/005/006/012/016 uniformly AND adds general rectangular
   (|left|>=2) factorizations the current family layer lacks.
+  REFERENCE IMPLEMENTATION (read first): the gristmill-rewrites
+  Rust kernel — https://github.com/Br0kenSmi1e/gristmill-rewrites —
+  src/biclique/: graph.rs (term bipartitions interned by GraphKey
+  (left_exts, right_exts, contracted) — the hash-grouped graph
+  construction), search.rs (maximal weighted rank-one biclique
+  enumeration, BK-style expand), mod.rs (BicliqueSpace: snapshot()
+  candidates + select(candidate, left_mask, right_mask) — the exact
+  mask-selection interface this design adopts). The harness links
+  this crate as gristmill_rewrites; its candidates are the layer-1
+  objects of the hierarchy.
   STANDING RULES as usual (battery, oracle-verify any emitted
   candidate, load guard, no mainline edits); record trial lines per
   gate outcome.
