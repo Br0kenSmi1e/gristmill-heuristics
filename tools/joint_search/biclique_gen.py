@@ -109,6 +109,7 @@ def build_layer1(terms, ext):
             adj[("L", li)].add(("R", ri))
             adj[("R", ri)].add(("L", li))
         for bl, br in _maximal_bicliques(L, R, adj):
+            bl, br = sorted(bl), sorted(br)
             if len(bl) < 2 and len(br) < 2:
                 continue
             terms_cov = set()
