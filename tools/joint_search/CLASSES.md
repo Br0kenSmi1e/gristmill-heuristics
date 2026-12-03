@@ -94,6 +94,33 @@ landed classes.
      serial structure; stall (>10 min without competitive incumbent)
      = measured negative, monolith route dead, asymmetric
      generator-judge architecture stands.
+  MECHANISM (exact semantics — the user corrected two misreadings;
+  do not re-misread):
+  (a) GENERATION IS UNCONDITIONAL — NO MASKS IN GENERATION. B1 = a
+      maximal biclique of the terms. B2 = a maximal biclique of B1's
+      induced rest-graph (rests + UNTOUCHED terms — the graph must be
+      the full induced one, else cross-family sharing, C-005/C-006,
+      is lost). B3 of B2, etc. Generation of B2 depends only on B1
+      (the object), never on which subset of B1 will later be chosen.
+      Do NOT make generation conditional on layer-1 masks — that was
+      the first misreading; it is a different (lazy) scheme, not this
+      one.
+  (b) MASKS EXIST ONLY AT SELECTION. Choosing entries from B2
+      requires m1 (which terms of B1 are taken): entries of B2 whose
+      ancestor layer-1 terms are NOT in m1 are masked OUT; then m2
+      selects among what remains. Constraints = support-containment
+      between adjacent layers (a B2 entry requires all its ancestor
+      B1 terms selected) + activation thresholds (|m| >= 2) + per-term
+      factor-disjointness across chosen bicliques.
+  (c) COMPLETENESS: any biclique B' among m1-rests is also a biclique
+      in B1's FULL rest-graph (m1 subset of B1's terms only grows the
+      graph), hence B' is contained in some maximal B2 of that graph
+      — generation needs B1, never m1. Multiple independent
+      first-level families serialize along a path: apply B1 first;
+      B1' is still a biclique of the rewritten graph, contained in
+      some maximal biclique there. So (maximal-object DAG, masks at
+      selection, support-containment) covers the whole factorization
+      space.
   PHASE 2 (after gates): replace the additive layer with the BICLIQUE
   MASK HIERARCHY (user's design, 2026-12-02 discussion): maximal
   rank-one bicliques from term bipartitions (kernel's GraphKey
