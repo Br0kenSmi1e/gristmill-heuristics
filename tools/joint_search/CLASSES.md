@@ -56,9 +56,12 @@ landed classes.
 ## Open
 
 - **C-022 position-encoded peak memory in the lattice ILP [seeded
-  2026-12-02, user design]** — encode serial peak memory as a NATIVE
-  currency via position binaries s_{i,l} (op i executes at position l),
-  recovering a topological order of the emitted DAG. Encoding rules
+  2026-12-02, user design]** — SOLVER: HiGHS ILP ONLY (no CP-SAT;
+  CP-SAT remains in the branch only as the C-021 reference/monolith
+  and the sched_cpsat arrangement pricer used in C-019 validation).
+  Encode serial peak memory as a NATIVE currency via position
+  binaries s_{i,l} (op i executes at position l), recovering a
+  topological order of the emitted DAG. Encoding rules
   (verified in design discussion; NO harmful big-M):
   (a) assignment rows (each op exactly one position; each position
       <=1 op) — assignment polytope, TU;
@@ -87,8 +90,9 @@ landed classes.
   (model == emitted accounting) throughout.
 
 - **C-023 unified biclique additive layer [seeded 2026-12-02, user
-  design; SUPERSEDES the family machinery]** — replace the current
-  sum-family machinery (sum_group_candidates + h/r/s/w + comb_cost,
+  design; SUPERSEDES the family machinery]** — SOLVER: HiGHS ILP ONLY
+  (same note as C-022; generation is plain Python pre-computation).
+  Replace the current sum-family machinery (sum_group_candidates + h/r/s/w + comb_cost,
   the branch's buggiest layer: B-002/004/006/009/011) with the
   biclique mask encoding. Claim verified in design discussion: ALL
   sharing bicliques (|left|>=2 OR |right|>=2) subsume the old cofactor
