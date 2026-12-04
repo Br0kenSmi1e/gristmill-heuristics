@@ -2597,13 +2597,22 @@ def member_instance_signs(mterm, n_cofactor, gsig, r):
     raise RuntimeError("member instance not found")
 
 
-def emit_global(solpack, ext):
+def emit_global(solpack, ext, unit_log=None):
     """Emit one Program from a joint global-ILP solution.
 
     Sign conventions (verified by the oracle): every emitted intermediate is
     its canonical form; a written instance equals (orbit sign) x canonical,
     so true contributions pick up coeff x (product of instance signs).
-    Permutes use output=[pi_inv(q)] (settled by numpy microtest)."""
+    Permutes use output=[pi_inv(q)] (settled by numpy microtest).
+
+    unit_log (C-022): if a list is passed, it is extended with one unit
+    tag per emitted value (parallel to the returned values array), so a
+    caller can reorder the program by units and renumber.
+    Tags: ("y", sig) formation trees, ("z", tg) rep evals, ("r", gamma,
+    tg, ci) rest trees, ("S", gamma, ov) family S-sums, ("comb", gamma,
+    ov) combines, ("plain", tg, t) standalone member evals, ("wsum", ov,
+    sig) cluster pre-sums, ("wperm", ov, sig) cluster permutes,
+    ("iperm", key, ov) item orbit permutes, ("final", ov) final lincombs."""
     U = solpack["U"]
     sol = solpack["sol"]
     per_out = solpack["per_out"]
@@ -2615,6 +2624,7 @@ def emit_global(solpack, ext):
     #     subsets: factor count is a valid topological order)
     sig_ref = {}
     for s in sorted(sol["x"], key=lambda s: len(U[s]["cfactors"])):
+        _n0 = len(values)
         rec = U[s]
         cover = sol["y"][s]
         used = frozenset().union(*(b[0] for b in cover)) if cover \
@@ -2633,6 +2643,12 @@ def emit_global(solpack, ext):
         ref, out = emit_binary_tree(values, leaf_info, list(rec["cfree"]),
                                     rec["cdom"], ext, sign=fsign)
         sig_ref[s] = (ref, out)
+        if unit_log is not None:
+            unit_log.extend([("y", s)] * (len(values) - _n0))
+
+    def _tag(mark, n0_):
+        if unit_log is not None:
+            unit_log.extend([mark] * (len(values) - n0_))
 
     def cofactor_ref(gsig):
         if gsig in sig_ref:
@@ -2707,8 +2723,10 @@ def emit_global(solpack, ext):
                 for i, (tid, ls) in enumerate(rest):
                     if i not in covered_rest:
                         leaf_info.append(({"Tensor": tid}, tuple(ls)))
+                _n0 = len(values)
                 ref, _ = emit_binary_tree(values, leaf_info, keep_term,
                                           term["dom"], ext)
+                _tag(("r", gamma, tg, ci), _n0)
                 # members: identity ride directly; non-identity members
                 # are emitted separately as plain full evaluations (the
                 # post-family section) and charged in the ILP — they must
@@ -2745,12 +2763,14 @@ def emit_global(solpack, ext):
                         sum_coeffs.append(terms[t]["coeff"]
                                           * s_orbit
                                           * s_rest)
+            _n0 = len(values)
             vid = len(values)
             values.append({"LinComb": {
                 "coeff": [[c.numerator, c.denominator] for c in sum_coeffs],
                 "code": {"inputs": sum_inputs,
                          "output": s_order, "domains": dict(s_dom)},
                 "args": sum_args}})
+            _tag(("S", gamma, pod["ov"]), _n0)
             gref, gorder = cofactor_ref(gsig)
             gin = [S_BASE + cid if cid in cf_rest else first_ren_inv[cid]
                    for cid in gorder]
@@ -2758,12 +2778,14 @@ def emit_global(solpack, ext):
             for l in gin:
                 if l < S_BASE and str(l) not in step_dom:
                     step_dom[str(l)] = terms[0]["dom"][l]
+            _n0 = len(values)
             vid2 = len(values)
             values.append({"Einsum": {
                 "coeff": [1, 1],
                 "code": {"inputs": [gin, s_order], "output": list(range(r)),
                          "domains": step_dom},
                 "args": [gref, {"Value": vid}]}})
+            _tag(("comb", gamma, pod["ov"]), _n0)
             if fam_sig.get(gamma):
                 # C-016: orbit-consistent — the whole perm orbit rides
                 # the family result; members are NOT emitted standalone
@@ -2786,9 +2808,11 @@ def emit_global(solpack, ext):
                 mterm = terms[t]
                 leaf_info = [({"Tensor": tid}, tuple(ls))
                              for tid, ls in mterm["factors"]]
+                _n0 = len(values)
                 ref, _ = emit_binary_tree(values, leaf_info,
                                           list(range(r)),
                                           mterm["dom"], ext)
+                _tag(("plain", tg, t), _n0)
                 contribs.append((ref, mterm["coeff"]))  # plain eval: exact
 
         # ungrouped reps: evaluate once; perm members ride via permutes.
@@ -2815,8 +2839,10 @@ def emit_global(solpack, ext):
             for i, (tid, ls) in enumerate(term["factors"]):
                 if i not in used:
                     leaf_info.append(({"Tensor": tid}, tuple(ls)))
+            _n0 = len(values)
             ref, _ = emit_binary_tree(values, leaf_info, list(range(r)),
                                       term["dom"], ext)
+            _tag(("z", tg), _n0)
             block_sign = 1
             for b in cover:
                 if len(b) > 4:
@@ -2876,7 +2902,9 @@ def emit_global(solpack, ext):
                          "domains": {str(l): terms[0]["dom"][l]
                                      for l in range(r)}},
                 "args": [item_by_key[k][0] for k in ks]}})
+            _tag(("wsum", pod["ov"], sig), _n0)
             contribs.append(({"Value": vid}, Fraction(1)))
+            _n0 = len(values)
             for pi, rho in sig:
                 pi_inv = [pi.index(q) for q in range(r)]
                 outdom = {str(l): terms[0]["dom"][l] for l in range(r)}
@@ -2888,11 +2916,13 @@ def emit_global(solpack, ext):
                              "domains": outdom},
                     "args": [{"Value": vid}]}})
                 contribs.append(({"Value": vid2}, rho))
+            _tag(("wperm", pod["ov"], sig), _n0)
             clustered.update(ks)
 
         for key, ref, base_cf, sig in items:
             if key in clustered:
                 continue
+            _n0 = len(values)
             if base_cf:
                 contribs.append((ref, base_cf))
             if sig is None and key[0] == "z":
@@ -2910,6 +2940,7 @@ def emit_global(solpack, ext):
                                  "domains": outdom},
                         "args": [ref]}})
                     contribs.append(({"Value": vid}, cf))
+                _tag(("iperm", key, pod["ov"]), _n0)
                 continue
             for pi, rho in (sig or ()):
                 pi_inv = [pi.index(q) for q in range(r)]
@@ -2922,8 +2953,10 @@ def emit_global(solpack, ext):
                              "domains": outdom},
                     "args": [ref]}})
                 contribs.append(({"Value": vid}, rho * base_cf))
+            _tag(("iperm", key, pod["ov"]), _n0)
 
         outdom = {str(l): terms[0]["dom"][l] for l in range(r)}
+        _n0 = len(values)
         vid = len(values)
         values.append({"LinComb": {
             "coeff": [[cf.numerator, cf.denominator] for _, cf in contribs],
@@ -2931,6 +2964,7 @@ def emit_global(solpack, ext):
                      "output": list(range(r)),
                      "domains": outdom},
             "args": [ref for ref, _ in contribs]}})
+        _tag(("final", pod["ov"]), _n0)
         outputs.append(vid)
     return {"values": values, "outputs": outputs}
 
