@@ -19,9 +19,9 @@ def _patterns_of(program):
     """Ordered (tid, pattern) collection, matching harness collect_patterns."""
     pats = {}
     for v in program["values"]:
-        if "Einsum" not in v:
+        d = v.get("Einsum") or v.get("LinComb")
+        if d is None:
             continue
-        d = v["Einsum"]
         for arg, inp in zip(d["args"], d["code"]["inputs"]):
             if "Tensor" in arg:
                 pat = tuple(d["code"]["domains"][str(l)] for l in inp)

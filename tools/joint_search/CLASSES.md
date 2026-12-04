@@ -73,36 +73,27 @@ landed classes.
   bench corpus; the currency is now native and emission-realizable
   for sizes where intermediates dominate.
 
-- **C-023 unified biclique additive layer [seeded 2026-12-02, user
-  design; SUPERSEDES the family machinery]** — SOLVER: HiGHS ILP ONLY
-  (same note as C-022; generation is plain Python pre-computation).
-  Replace the current sum-family machinery (sum_group_candidates + h/r/s/w + comb_cost,
-  the branch's buggiest layer: B-002/004/006/009/011) with the
-  biclique mask encoding. Claim verified in design discussion: ALL
-  sharing bicliques (|left|>=2 OR |right|>=2) subsume the old cofactor
-  families — star (|left|=1) = C-004; rectangle (both>=2) = the new
-  class (measured ccsd-only, 5-6). One uniform object: activation bit
-  + per-side mask bits (rank-one hereditary — soundness free),
-  support-containment between layers, activation threshold >=2,
-  per-term factor-disjointness, prices linear in mask bits, emission =
-  two side-sum ops + one combine.
-  Generation (per MECHANISM block in C-021): unconditional — GraphKey
-  hash-grouped bipartitions (reference: gristmill-rewrites
-  src/biclique/, graph.rs/search.rs/mod.rs), BK search only WITHIN
-  groups, NEVER raw-graph (F-005); layer-2 over the FULL induced
-  rest-graph (rests + untouched terms, else C-005/C-006 cross-family
-  sharing is lost).
-  KNOWN BUG TO FIX FIRST: the C-021 phase-2 splice bug — emit_global's
-  C-016 orbit-permute args double-remapped at the inserted-block
-  boundary. Fix per the session's own recommendation: INLINE per-pod
-  emission (emit biclique ops at build time inside emit_global's pod
-  loop), NOT splice-after. Deterministic repro: workers=1 + seed.
-  GATES: pricing parity is THE gate — battery must reproduce the
-  current scoreboard with the hard self-check (model == emitted
-  price/bytes/peak) all-green; then the validation metric: do ccsd's
-  rectangles ACTIVATE in the optimum, and what do they buy?
-  Term-orbit preprocessing (C-007/C-018) and the sharing lattice (G1)
-  stay unchanged; term-orbit signs fold into biclique edge weights.
+- **C-023 unified biclique additive layer [LANDED 2026-12-04 — the
+  default additive layer]** — REPLACES the family machinery in the
+  lattice ILP. Verified record in NOTES.md. Universals:
+  generation = unconditional GraphKey-grouped term-bipartition
+  graphs (key v3 = sorted role multisets + role-level contracted
+  pairing; frames are sound by construction) + smaller-side closure
+  enumeration + sign-exact rank-one weights (c_eff.s_L.s_R);
+  selection = activation + per-side masks + forced edge vars +
+  per-orbit-class use bits (sum_K u <= 1; the ride is per-class
+  sound) + [sum_m >= 2] side indicators for exact skip-fold pricing;
+  side sigs join the formation universe; emission = inline per pod,
+  per-arg input labels, no splice.
+  PARITY GATE (battery, self-checks exact, oracle green):
+  mp3 0.6564 | ccd 0.9919 | ccsd 0.9348 | adc2 1.000000 — the train
+  scoreboard reproduced EXACTLY; held-out parity-or-better (lambda
+  0.9288, eom 0.9418, ccsd_t 0.4100). VALIDATION METRIC: rectangles
+  activate (4 multi-left/masked-rectangular in the ccsd wall
+  optimum); flop-objective ccsd 0.93199 verified with 6 multi-left
+  activations — the new class buys ~0.3% in cost space on ccsd, zero
+  elsewhere (none exist). Wall-model: ccsd 0.9198 (was 0.9332).
+  The family layer survives behind JS_ADDITIVE=family.
 
 - **C-021 monolithic CP-SAT joint model: tractability test
   [PHASE 1 COMPLETE — gates passed; PHASE 2 in progress with a
@@ -129,6 +120,13 @@ landed classes.
   (forward refs in orbit-permute args) — next-session fix: inline
   per-pod emission instead of splice-after-the-fact (design notes in
   NOTES.md).
+  PHASE-2 RESOLVED 2026-12-04 (with C-023): splice deleted — inline
+  per-pod emission in proto.emit_global (sol["bc"] descriptors). The
+  deterministic repro (workers=1, seed 0, MONO_MIN_BICLIQUES=2) then
+  exposed the REAL mono-side defect: biclique edge term indices were
+  pod-local but coverage rows are global (reps double-covered) —
+  fixed; ccsd ramp with 3 active bicliques (incl. a 7-node star and
+  plain-member evals) verifies.
 
   ORIGINAL SEED TEXT (2026-12-02, for the record): build the FULL
   joint problem (structure × scheduling × memory) as ONE CP-SAT

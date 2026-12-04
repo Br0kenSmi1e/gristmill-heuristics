@@ -54,21 +54,43 @@ def side_sig(facs, term, free):
     return proto.canon_full(facs, term["dom"], free)
 
 
-def build_layer1(terms, ext):
+def build_layer1(terms, ext, c_eff=None):
     """Layer-1 biclique universe for one output's rep terms.
 
-    Returns (graphs, bicliques):
-      graphs: key -> {"left": {lsig: ...}, "right": {rsig: ...},
-                      "edges": {(li, ri): {"terms": set, "coeff": Fraction}}}
-      bicliques: list of dicts with key, left node ids, right node ids,
-                 per-node coeff deltas, covered terms.
+    c_eff: optional list of identity-folded effective coefficients per
+    rep (orbit_signature's c_eff — identity-perm members folded); the
+    default is the raw term coeff.
+
+    Edge weights are PER TERM and sign-exact: w(li,ri,t) =
+    c_eff(t) * s_L * s_R where s_L/s_R are the canon_full orbit signs
+    of the term's side instances vs their canonical forms. The combine
+    realizes term t as w(li,ri,t) x L_li x R_ri; the rank-one filter
+    runs over these weights.
+
+    FRAME CONSISTENCY (v3, measured on ccd): the side sums read each
+    node with per-arg input labels (truthmill args are POSITIONAL —
+    verified in expand.rs), so per-node axis order is absorbed at
+    emission. What must agree within a graph: (i) the role MULTISET
+    per side — each free axis's role ("out", p) | ("ctr", dom); and
+    (ii) the role-level pairing of contracted axes. Additionally each
+    NODE carries its canonical-order role vector, and a sig appearing
+    with two different role vectors is SPLIT into two nodes (the
+    combine has one frame; inconsistent node frames would misassign
+    axes). GraphKey = (sorted lroles, sorted rroles, pairing over
+    frame positions). BK within groups, never raw-graph (F-005).
+
+    Returns (graphs, bicliques, key_ids_map):
+      graphs: key -> {"left"/"right": nodekey -> id, "roles_l"/
+              "roles_r": sorted role tuples, "pairing": ((fiL, fiR)
+              frame-position pairs), "node_roles": ("L", id) -> role
+              vector over the node's canonical free order,
+              "edges": (li, ri) -> {"terms": {t: w_t}}}
+      bicliques: maximal rank-one-consistent node rectangles.
     """
-    # build per-graph edge tables
     graphs = {}
-    key_ids_map = {}
-    rens = {}
     for t, term in enumerate(terms):
         n = len(term["factors"])
+        ct = c_eff[t] if c_eff is not None else term["coeff"]
         for left, right in term_bipartitions(term):
             left_facs = [term["factors"][i] for i in sorted(left)]
             right_facs = [term["factors"][i] for i in sorted(right)]
@@ -78,35 +100,80 @@ def build_layer1(terms, ext):
             contracted = (left_labs & right_labs) - out_labs
             left_free = (left_labs & (right_labs | out_labs))
             right_free = (right_labs & (left_labs | out_labs))
-            lsig, lren, _lsgn = side_sig(left_facs, term, left_free)
-            rsig, rren, _rsgn = side_sig(right_facs, term, right_free)
-            key = (tuple(sorted(term["dom"][l] for l in left_free)),
-                   tuple(sorted(term["dom"][l] for l in right_free)),
-                   tuple(sorted(term["dom"][l] for l in contracted)))
-            rens.setdefault((key, "L", lsig), lren)
-            rens.setdefault((key, "R", rsig), rren)
-            key_ids_map[key] = (tuple(sorted(left_free)),
-                                tuple(sorted(right_free)),
-                                tuple(sorted(contracted)))
+            lsig, lren, lsgn = side_sig(left_facs, term, left_free)
+            rsig, rren, rsgn = side_sig(right_facs, term, right_free)
+            r_ = term["rank"]
+            lren_inv = {v: k for k, v in lren.items()}
+            rren_inv = {v: k for k, v in rren.items()}
+            _bL, cfreeL, _cdL = proto.canon_record(lsig)
+            _bR, cfreeR, _cdR = proto.canon_record(rsig)
+
+            def role_of(ren_inv, c):
+                l = ren_inv[c]
+                return ("out", l) if l < r_ else ("ctr", term["dom"][l])
+
+            # canonical-order role vectors (per node)
+            lroles_c = tuple(role_of(lren_inv, c) for c in cfreeL)
+            rroles_c = tuple(role_of(rren_inv, c) for c in cfreeR)
+            lroles = tuple(sorted(lroles_c))
+            rroles = tuple(sorted(rroles_c))
+
+            def frame_index(roles_sorted, role, occ):
+                k = 0
+                for i, r2 in enumerate(roles_sorted):
+                    if r2 == role:
+                        if k == occ:
+                            return i
+                        k += 1
+                raise RuntimeError("frame index not found")
+
+            def occ_of(roles_c, j):
+                role = roles_c[j]
+                return sum(1 for j2 in range(j)
+                           if roles_c[j2] == role)
+
+            pairing = []
+            for l in sorted(contracted):
+                cL, cR = lren[l], rren[l]
+                jL = list(cfreeL).index(cL)
+                jR = list(cfreeR).index(cR)
+                fiL = frame_index(lroles, lroles_c[jL],
+                                  occ_of(lroles_c, jL))
+                fiR = frame_index(rroles, rroles_c[jR],
+                                  occ_of(rroles_c, jR))
+                pairing.append((fiL, fiR))
+            pairing = tuple(sorted(pairing))
+            key = (lroles, rroles, pairing)
             gph = graphs.setdefault(key, {"left": {}, "right": {},
+                                          "node_roles": {},
                                           "edges": defaultdict(
-                                              lambda: {"terms": set(),
-                                                       "coeff": 0})})
-            li = gph["left"].setdefault(lsig, len(gph["left"]))
-            ri = gph["right"].setdefault(rsig, len(gph["right"]))
-            e = gph["edges"][(li, ri)]
-            e["terms"].add(t)
-            e["coeff"] += term["coeff"]
-    # drop zero-coeff edges and empty graphs (reference: graph.rs build)
-    graphs = {k: g for k, g in graphs.items() if g["edges"]}
+                                              lambda: {"terms": {}})})
+            li_key = (lsig, lroles_c)
+            ri_key = (rsig, rroles_c)
+            li = gph["left"].setdefault(li_key, len(gph["left"]))
+            ri = gph["right"].setdefault(ri_key, len(gph["right"]))
+            gph["node_roles"][("L", li)] = lroles_c
+            gph["node_roles"][("R", ri)] = rroles_c
+            w_t = ct * lsgn * rsgn
+            if w_t == 0:
+                continue
+            gph["edges"][(li, ri)]["terms"][t] = w_t
+    # drop empty graphs; split multi-weight edges: terms sharing one
+    # edge must have EQUAL weights (the combine slot (li,ri) carries a
+    # single alpha*beta coefficient) — keep the plurality weight class;
+    # dropped terms stay coverable via other edges/bicliques/z-covers.
     for g in graphs.values():
-        g["edges"] = {k: e for k, e in g["edges"].items()
-                      if e["coeff"] != 0}
+        for ek, e in list(g["edges"].items()):
+            byw = defaultdict(list)
+            for t, w in e["terms"].items():
+                byw[w].append(t)
+            if len(byw) > 1:
+                keep = max(byw.values(), key=len)
+                e["terms"] = {t: e["terms"][t] for t in keep}
     graphs = {k: g for k, g in graphs.items() if g["edges"]}
 
-    # maximal bicliques per graph via BK on the node-adjacency,
-    # keeping the reference's rank-one delta semantics simplified:
-    # we enumerate maximal bicliques (node sets) by BK with pivoting.
+    # maximal bicliques per graph (left-closure DFS), then the
+    # rank-one filter over the signed per-edge weights
     bicliques = []
     for key, g in graphs.items():
         L = sorted(g["left"].values())
@@ -115,115 +182,117 @@ def build_layer1(terms, ext):
         for (li, ri) in g["edges"]:
             adj[("L", li)].add(("R", ri))
             adj[("R", ri)].add(("L", li))
-        # whole-term orbit signs for the lincomb folding: the written
-        # term = sign_t x (canonL x canonR) as output-space values
-        # (canon(term) == canonL x canonR as multisets)
-        st = {}
-        for t, term in enumerate(terms):
-            st[t] = proto.canon_full(term["factors"], term["dom"],
-                                     set(range(term["rank"])))[2]
-        edge_map = {}
-        for (li, ri), e in g["edges"].items():
-            for t in e["terms"]:
-                edge_map[(li, ri, t)] = e["coeff"] * st[t]
         for bl, br in _maximal_bicliques(L, R, adj):
             bl, br = sorted(bl), sorted(br)
             if len(bl) < 2 and len(br) < 2:
                 continue
-            # rank-one consistency over SIGNED edge coeffs:
-            # sc(li,ri,t) = alpha_L(li) * beta_R(ri) for every covered
-            # edge (the reference kernel's normalize step, generalized
-            # to signed coeffs)
-            edges_cov = [(li, ri, t, edge_map[(li, ri, t)])
+            edges_cov = [(li, ri, t, w)
                          for li in bl for ri in br
-                         for t in sorted(g["edges"].get((li, ri),
-                                                        {"terms": ()})["terms"])]
+                         for t, w in sorted(g["edges"].get(
+                             (li, ri), {"terms": {}})["terms"].items())]
             if not edges_cov:
                 continue
-            al = {bl[0]: 1}
-            ok = True
-            for li in bl[1:]:
-                base = next((sc for l2, r2, t2, sc in edges_cov
-                             if l2 == li), None)
-                ref = next((sc for l2, r2, t2, sc in edges_cov
-                            if l2 == bl[0]), None)
-                if base is None or ref in (None, 0) or base % ref != 0:
-                    ok = False
-                    break
-                al[li] = base // ref
-            bratios = {}
-            if ok:
-                for ri in br:
-                    base = next((sc for l2, r2, t2, sc in edges_cov
-                                 if r2 == ri), None)
-                    if base is None:
-                        ok = False
-                        break
-                    bratios[ri] = base
-            if ok:
-                for li, ri, t, sc in edges_cov:
-                    if sc != al[li] * bratios[ri]:
-                        ok = False
-                        break
-            if not ok:
-                continue   # not rank-one decomposable — skip
+            dec = rank_one_decompose(
+                [(li, ri, w) for li, ri, _t, w in edges_cov], bl, br)
+            if dec is None:
+                continue
+            al, bratios = dec
             terms_cov = sorted({t for _, _, t, _ in edges_cov})
             bicliques.append({"key": key, "left": bl, "right": br,
                               "terms": terms_cov, "graph": g,
                               "alpha": al, "beta": bratios,
                               "edges": edges_cov})
-    return graphs, bicliques, key_ids_map, rens
+    return graphs, bicliques, {}
+
+
+def rank_one_decompose(edge_ws, bl, br):
+    """edge_ws: [(li, ri, w)] with per-edge weight w (Fraction or int).
+    Returns (alpha, beta) dicts with w == alpha[li]*beta[ri] on every
+    edge, or None. Sub-rectangles of a rank-one rectangle are rank-one
+    (hereditary — masks stay sound)."""
+    al = {bl[0]: 1}
+    for li in bl[1:]:
+        base = next((w for l2, _r2, w in edge_ws if l2 == li), None)
+        ref = next((w for l2, _r2, w in edge_ws if l2 == bl[0]), None)
+        if base is None or ref in (None, 0) or base % ref != 0:
+            return None
+        al[li] = base // ref
+    bratios = {}
+    for ri in br:
+        base = next((w for _l2, r2, w in edge_ws if r2 == ri), None)
+        if base is None:
+            return None
+        bratios[ri] = base
+    for li, ri, w in edge_ws:
+        if w != al[li] * bratios[ri]:
+            return None
+    return al, bratios
 
 
 def _maximal_bicliques(L, R, adj):
-    """Maximal bicliques via left-subset closure DFS with common-
-    neighborhood pruning. adj: ('L',li)/('R',ri) node -> neighbor set.
-    A biclique (A,B) with B = common neighborhood of A is right-maximal
-    by construction; left-maximal iff no outside left node is adjacent
-    to all of B."""
-    order = sorted(L)
-    # right nodes are ('R', ri)-tagged to match the adjacency keys
-    # (untagged ids made every intersection empty — the zero-biclique
-    # bug; caught by a toy unit check)
-    Rf = frozenset(("R", r) for r in R)
+    """Maximal bicliques via closure enumeration over the SMALLER
+    side: for B0 subset of the small side, A = common neighborhood of
+    B0, B = common neighborhood of A; (A,B) is maximal iff B == B0's
+    closure (B' == B). Every maximal biclique appears (its small side
+    is enumerated). The side choice matters exponentially: the
+    left-closure DFS over a 40-node left side hung ccsd_lambda
+    (measured); right-closure over the 6-node side is trivial.
+    adj: ('L',li)/('R',ri) node -> neighbor set."""
     out = set()
+    # enumerate over the smaller side
+    if len(L) <= len(R):
+        small, big = [("L", l) for l in sorted(L)],             [("R", r) for r in sorted(R)]
+        swap = False
+    else:
+        small, big = [("R", r) for r in sorted(R)],             [("L", l) for l in sorted(L)]
+        swap = True
+    n = len(small)
 
-    def rec(i, A, common):
-        if A and common:
-            leftmax = not any(adj.get(("L", u), set()) >= common
-                              for u in order if u not in A)
-            if leftmax:
-                out.add((frozenset(A),
-                         frozenset(r for _t, r in common)))
-        if i == len(order):
+    def common(nodes):
+        """common neighborhood of a set of same-side nodes, on the
+        other side"""
+        if not nodes:
+            return frozenset(big)
+        it = iter(nodes)
+        c = adj.get(nodes[0] and (nodes[0][0], nodes[0][1]), set())             if False else None
+        c = None
+        for nd in nodes:
+            nb = adj.get(nd, set())
+            c = nb if c is None else (c & nb)
+        return frozenset(c) if c is not None else frozenset(big)
+
+    # subset enumeration with common-neighborhood pruning
+    def rec(i, chosen, common_big):
+        if chosen:
+            other = common_big
+            back = common_nodes(other)
+            if back == frozenset(chosen) and other:
+                emit(chosen, other)
+        if i == n:
             return
-        u = order[i]
-        c2 = common & adj.get(("L", u), set())
+        u = small[i]
+        c2 = common_big & adj.get(u, set())
         if c2:
-            rec(i + 1, A | {u}, c2)
-        rec(i + 1, A, common)
+            rec(i + 1, chosen + [u], c2)
+        rec(i + 1, chosen, common_big)
 
-    rec(0, frozenset(), Rf)
+    def common_nodes(big_side_nodes):
+        """common neighborhood of big-side nodes back on the small
+        side"""
+        c = None
+        for nd in big_side_nodes:
+            nb = adj.get(nd, set())
+            c = nb if c is None else (c & nb)
+        return frozenset(c) if c is not None else frozenset(small)
+
+    def emit(chosen, other):
+        if swap:
+            # chosen are R nodes, other are L nodes
+            out.add((frozenset(r for _t, r in other),
+                     frozenset(r for _t, r in chosen)))
+        else:
+            out.add((frozenset(r for _t, r in chosen),
+                     frozenset(r for _t, r in other)))
+
+    rec(0, [], frozenset(big))
     return sorted(out)
-
-
-def main():
-    import json
-    ROOT = HERE + "/../.."
-    for p in ["mp3", "ccd", "ccsd", "adc2"]:
-        problem = json.load(open(f"{ROOT}/benches/chemistry/{p}.json"))
-        proto.SYMS = problem["symmetries"]
-        bp = proto.build_problem(problem, {0: 16, 1: 64})
-        for pod in bp["per_out"]:
-            terms = [bp["all_terms"][pod["rep_base"] + k]
-                     for k in range(len(pod["groups"]))]
-            graphs, bicliques, _kids, _rens = build_layer1(terms, {0: 16, 1: 64})
-            rect = [b for b in bicliques
-                    if len(b["left"]) >= 2 and len(b["right"]) >= 2]
-            print(f"{p}/out{pod['ov']}: {len(terms)} terms -> "
-                  f"{len(graphs)} graphs, {len(bicliques)} maximal "
-                  f"bicliques ({len(rect)} rectangular)")
-
-
-if __name__ == "__main__":
-    main()

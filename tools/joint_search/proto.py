@@ -845,17 +845,24 @@ def _pack(bp, res):
 
 
 def solve_problem(problem, ext, time_limit=300, sums=True, group=True,
-                  partial_keep=True, byte_weight=0.0, live_cap=None):
+                  partial_keep=True, byte_weight=0.0, live_cap=None,
+                  additive=None):
     """One joint ILP over ALL outputs: cross-output sharing via a shared
     universe; term permutation orbits collapsed (representative solved once,
     members ride as free permutes). Serial-sum wall objective
     (+ optional byte_weight x traffic time; optional R3(a) live cap)."""
+    if additive is None:
+        # C-023: the biclique additive layer SUPERSEDES the family
+        # machinery (battery parity + strict wall/cost-space wins;
+        # trials/20261204-191450). JS_ADDITIVE=family keeps the old
+        # layer available for regression comparison.
+        additive = os.environ.get("JS_ADDITIVE", "biclique")
     bp = build_problem(problem, ext, group)
     res = solve_global(bp["all_terms"], ext, time_limit, sums,
                        partial_keep=partial_keep,
                        rep_meta=bp["rep_meta"], rep_pout=bp["rep_pout"],
                        rep_orbit=bp["rep_orbit"], byte_weight=byte_weight,
-                       live_cap=live_cap)
+                       live_cap=live_cap, additive=additive)
     if res[0] is None:
         return None
     return _pack(bp, res)
@@ -1625,17 +1632,29 @@ def finish_solve(ctx, xs, fun, status, mip_gap, t_build, extra_stats=None):
         "r": {rvars[j]: r_cov[(rvars[j][0], rvars[j][1])][rvars[j][2]][0]
               for j in range(nr) if xs[r0 + j] > 0.5},
     }
+    if ctx.get("additive") == "biclique":
+        descs, bc_all = bc_descriptors(ctx, xs)
+        sol["bc"] = descs
+        sol["bc_all"] = bc_all
+        stats["bicliques_active"] = len(descs)
     return (fun, sol, U, stats), stats
 
 
 def solve_global(terms, ext, time_limit=300, sums=True,
                  partial_keep=True, rep_meta=None, rep_pout=None,
-                 rep_orbit=None, byte_weight=0.0, live_cap=None):
+                 rep_orbit=None, byte_weight=0.0, live_cap=None,
+                 additive="family"):
     """Exact multi-level sharing ILP, serial-sum wall objective
     (optionally + byte_weight x R2 traffic time, C-020), optional R3(a)
-    bytes-live cap row. Returns ((obj, sol, U, stats), stats)."""
-    ctx = build_global(terms, ext, sums, partial_keep, rep_meta,
-                       rep_pout, rep_orbit)
+    bytes-live cap row. additive selects the additive layer: "family"
+    (C-004 lineage) or "biclique" (C-023 mask hierarchy).
+    Returns ((obj, sol, U, stats), stats)."""
+    if additive == "biclique":
+        ctx = build_global_biclique(terms, ext, rep_meta, rep_pout,
+                                    rep_orbit)
+    else:
+        ctx = build_global(terms, ext, sums, partial_keep, rep_meta,
+                           rep_pout, rep_orbit)
     from scipy.sparse import vstack
     rows = list(ctx["rows"])
     lb = list(ctx["lb"])
@@ -2673,6 +2692,7 @@ def emit_global(solpack, ext, unit_log=None):
 
         contribs = []
         fam_items = []   # (gamma, ref): orbit-consistent family results
+        bc_items = []    # (tag, ref, sigK): active biclique results
         fam_sig = sol.get("fam_sig", {})
 
         for gamma in sorted(sol["h"]):
@@ -2793,6 +2813,149 @@ def emit_global(solpack, ext, unit_log=None):
             else:
                 contribs.append(({"Value": vid2}, Fraction(1)))
 
+        # C-023: biclique-covered reps (mask hierarchy) — emitted
+        # INLINE, per pod (NOT spliced after the fact — the splice's
+        # renumbering was the C-021 phase-2 bug). Descriptor schema
+        # (v3, role frames):
+        #   {"ov", "rank", "left"/"right": [(sig, coeff, axis_fp)]
+        #      with axis_fp[j] = frame position of the node value's
+        #      axis j (native body order for singletons, sorted-cfree
+        #      for formed values),
+        #    "frameL"/"frameR": sorted role tuples (("out", p) |
+        #      ("ctr", dom)), "pairing": ((fiL, fiR) contracted frame
+        #      position pairs), "orbit_sig": [(perm, ratio)] ride
+        #      (lattice path) or absent + "nonid_plain" (mono path)}
+        # The combine namespace comes from the roles alone: output
+        # positions by role, contracted axes paired by synthetic ids —
+        # no rens (measured: mixed-term frames need role-pinned keys).
+        for bc in sol.get("bc", []):
+            if bc["ov"] != pod["ov"]:
+                continue
+            r_ = pod["rank"]
+            tdom = {}
+            for _tm in pod["terms"]:
+                tdom.update(_tm["dom"])
+            frameL, frameR, pairing = bc["frameL"], bc["frameR"], \
+                bc["pairing"]
+            side_ref = {}
+            side_frame = {}
+            side_fold = {"L": Fraction(1), "R": Fraction(1)}
+            for side, nodes in (("L", bc["left"]), ("R", bc["right"])):
+                frame = frameL if side == "L" else frameR
+                flab = list(range(len(frame)))
+                fdom = {str(i): (tdom[role[1]] if role[0] == "out"
+                                 else role[1])
+                        for i, role in enumerate(frame)}
+                if len(nodes) == 1:
+                    # skip-fold: no side-sum op; the combine reads the
+                    # node value directly, coeff folded into the
+                    # combine's einsum coeff; the node's NATIVE axis
+                    # order maps to the frame via axis_fp
+                    sig, coef, axis_fp = nodes[0]
+                    body2, _cf2, _cd2 = canon_record(sig)
+                    if sig in sig_ref:
+                        side_ref[side] = sig_ref[sig][0]
+                    else:
+                        assert len(body2) == 1
+                        side_ref[side] = {"Tensor": body2[0][0]}
+                    side_fold[side] = coef
+                    # skip-folded: store axis_fp (native axis j ->
+                    # frame position) for the combine's input labels
+                    side_frame[side] = list(axis_fp)
+                    continue
+                args, coeffs, inps = [], [], []
+                for sig, coef, axis_fp in nodes:
+                    body2, _cf2, _cd2 = canon_record(sig)
+                    if sig in sig_ref:
+                        args.append(sig_ref[sig][0])
+                    else:
+                        assert len(body2) == 1
+                        args.append({"Tensor": body2[0][0]})
+                    inps.append(list(axis_fp))
+                    coeffs.append(coef)
+                _n0 = len(values)
+                vid = len(values)
+                values.append({"LinComb": {
+                    "coeff": [[c.numerator, c.denominator]
+                              for c in coeffs],
+                    "code": {"inputs": inps,
+                             "output": flab,
+                             "domains": fdom},
+                    "args": args}})
+                _tag((f"b{side}sum", id(bc)), _n0)
+                side_ref[side] = {"Value": vid}
+                side_frame[side] = flab   # sum output: frame order
+            # one synthetic label per pairing leg; the SAME label at
+            # both endpoints (separate per-side maps — a frame
+            # position can appear as fiL in one pair and fiR in
+            # another when the pairing is crossed; a shared dict
+            # clobbers and degenerates the combine — measured on
+            # ccsd_lambda bic with pairing ((0,1),(1,0)))
+            synL = {}
+            synR = {}
+            for k, (fiL, fiR) in enumerate(pairing):
+                synL[fiL] = S_BASE + 3000 + k
+                synR[fiR] = S_BASE + 3000 + k
+
+            def _gin_lab(i, frame, syn):
+                role = frame[i]
+                if role[0] == "out":
+                    return role[1], tdom[role[1]]
+                return syn[i], role[1]
+
+            def _gin(side, frame, syn):
+                """(labels, label->dom) for the side's combine input:
+                summed side: value axes in frame order; skip-folded:
+                axis_fp (native axis j -> frame position)."""
+                sf = side_frame[side]
+                pairs = []
+                if sorted(sf) == list(range(len(frame))) and \
+                        sf != list(range(len(frame))):
+                    # skip-folded axis map (native -> frame)
+                    pairs = [_gin_lab(sf[j], frame, syn)
+                             for j in range(len(frame))]
+                else:
+                    pairs = [_gin_lab(i, frame, syn)
+                             for i in range(len(frame))]
+                return pairs
+            ginL_pairs = _gin("L", frameL, synL)
+            ginR_pairs = _gin("R", frameR, synR)
+            ginL = [p[0] for p in ginL_pairs]
+            ginR = [p[0] for p in ginR_pairs]
+            comb_dom = {}
+            for l, d in ginL_pairs + ginR_pairs:
+                comb_dom[str(l)] = d
+            for p in range(r_):
+                comb_dom[str(p)] = tdom[p]
+            _n0 = len(values)
+            vidc = len(values)
+            fold = side_fold["L"] * side_fold["R"]
+            values.append({"Einsum": {
+                "coeff": [fold.numerator, fold.denominator],
+                "code": {"inputs": [ginL, ginR],
+                         "output": list(range(r_)),
+                         "domains": comb_dom},
+                "args": [side_ref["L"], side_ref["R"]]}})
+            _tag(("bcomb", id(bc)), _n0)
+            if "orbit_sig" in bc:
+                # C-023 lattice path: the combine result is a
+                # final-lincomb item carrying the used class's orbit
+                # signature (rides and clusters handled below)
+                bc_items.append((bc["tag"], {"Value": vidc},
+                                 bc["orbit_sig"]))
+                continue
+            contribs.append(({"Value": vidc}, Fraction(1)))
+            for lt in bc.get("nonid_plain", []):
+                mterm = pod["terms"][lt]
+                leaf_info = [({"Tensor": tid}, tuple(ls))
+                             for tid, ls in mterm["factors"]]
+                _n0 = len(values)
+                ref, _ = emit_binary_tree(values, leaf_info,
+                                          list(range(r_)),
+                                          mterm["dom"], ext)
+                _tag(("bplain", id(bc), lt), _n0)
+                contribs.append((ref, mterm["coeff"]))
+
         # non-identity members of grouped reps: own plain evaluations
         # (skipped for orbit-consistent families, whose orbit rides free)
         for (g2, tg, ci) in sorted(sol["r"]):
@@ -2876,6 +3039,8 @@ def emit_global(solpack, ext, unit_log=None):
         for gamma, fref in fam_items:
             items.append((("h", gamma), fref, Fraction(1),
                           fam_sig[gamma]))
+        for bctag, fref, bsig in bc_items:
+            items.append((("b", bctag), fref, Fraction(1), bsig))
         # candidate-item universe for this output (pricing parity): all
         # reps with a signature + all consistent families touching it
         cand_items = []
@@ -2887,6 +3052,9 @@ def emit_global(solpack, ext, unit_log=None):
             if fam_sig.get(gamma) and any(
                     base <= e[0] < base + len(reps) for e in ctx):
                 cand_items.append((("h", gamma), fam_sig[gamma]))
+        for bcd in sol.get("bc_all", []):
+            if bcd["ov"] == pod["ov"]:
+                cand_items.append((("b", bcd["tag"]), bcd["sigK"]))
         present = {k for k, _, _, _ in items}
         item_by_key = {k: (ref, bc, sig) for k, ref, bc, sig in items}
         clustered = set()
@@ -3157,3 +3325,687 @@ def parse_sizes(s):
 
 if __name__ == "__main__":
     main()
+
+
+# ------------------------------------------------ C-023 biclique layer
+
+def build_global_biclique(terms, ext, rep_meta=None, rep_pout=None,
+                          rep_orbit=None):
+    """C-023 unified biclique additive layer — REPLACES the sum-family
+    machinery (sum_group_candidates + h/r/s/w + comb_cost) with the
+    biclique mask encoding over GraphKey-grouped term-bipartition
+    graphs (biclique_gen; BK within groups, never raw-graph, F-005).
+
+    Per biclique b (per output pod): activation bit va_b; per-side
+    mask bits ml/mr (rank-one hereditary — soundness free); edge vars
+    e = va AND ml AND mr (FORCED both ways: the combine physically
+    computes the whole selected rectangle, so coverage is exactly the
+    active edges — no contamination); per-orbit-class use bits
+    u_{b,K} with sum_K u <= 1 (the C-016 ride is sound within one
+    class). Coverage row per rep: sum z + sum e == 1 (r machinery
+    GONE). Side sigs not already candidates join the universe as
+    formable items (x/y) — rest sharing is then global (subsumes the
+    C-005/C-006 cross-family sharing through the plain product
+    lattice).
+
+    Pricing mirrors the family accounting exactly for stars
+    (|left|=1): right-node add-units == per-member S-adds, combine ==
+    (1+has_contr)*pc*po == (2 if cf_rest else 1)*pcomb, first-arg-free
+    adjustments on va, final-lincomb args 1+|sigK| with the ride
+    permutes on u_{b,K}, clusters (C-012/C-016) over ("b", bi) items.
+    """
+    import biclique_gen
+    t0 = time_mod.time()
+    U, term_blocks, term_entries = build_universe(terms)
+
+    nctx = defaultdict(int)
+    for t, blocks in enumerate(term_blocks):
+        for sig in {s for _, s in blocks}:
+            nctx[sig] += 1
+    sub_of = {}
+    for sig, rec in U.items():
+        subs = []
+        for idxs, subsig, subfree, subren, subsgn in subset_sigs(
+                rec["cfactors"], rec["cdom"], rec["cfree"]):
+            subs.append((idxs, subsig, subfree, subren, subsgn))
+        sub_of[sig] = subs
+        for _, ss, _, _, _ in subs:
+            nctx[ss] += 1
+
+    cand = [s for s in U if nctx[s] >= 2]
+    candset = set(cand)
+
+    # ---- biclique universe (per output pod)
+    pods = defaultdict(list)
+    for t in range(len(terms)):
+        pods[rep_pout[t][0]].append(t)
+    bics = []          # instance dicts
+    extra_sigs = set()
+    for ov, tlist in sorted(pods.items()):
+        tlist = sorted(tlist)
+        local_terms = [terms[t] for t in tlist]
+        c_eff = [rep_orbit[t][0] for t in tlist]
+        graphs, blist, _kids = \
+            biclique_gen.build_layer1(local_terms, ext, c_eff=c_eff)
+        for b in blist:
+            g = b["graph"]
+            # node keys are (sig, canonical-order role vector)
+            sigsL = {li: k[0] for k, li in g["left"].items()}
+            rolesL = {li: k[1] for k, li in g["left"].items()}
+            sigsR = {ri: k[0] for k, ri in g["right"].items()}
+            rolesR = {ri: k[1] for k, ri in g["right"].items()}
+            # class split by orbit signature of the covered rep
+            by_class = defaultdict(list)
+            for (li, ri, tl, w) in b["edges"]:
+                tg = tlist[tl]
+                by_class[rep_orbit[tg][1]].append((li, ri, tl, w))
+            classes = {}
+            for sigK, edges in by_class.items():
+                if sigK is None:
+                    continue   # degenerate rep (c_eff == 0): z-only
+                classes[sigK] = edges
+            if not classes:
+                continue
+            for sig in list(sigsL.values()) + list(sigsR.values()):
+                if sig not in candset:
+                    body, cf, _cd = canon_record(sig)
+                    if len(body) >= 2 or len(cf) < len(sig[0]):
+                        extra_sigs.add(sig)
+            bics.append({"ov": ov, "key": b["key"],
+                         "left": b["left"], "right": b["right"],
+                         "sigsL": sigsL, "sigsR": sigsR,
+                         "rolesL": rolesL, "rolesR": rolesR,
+                         "alpha": b["alpha"], "beta": b["beta"],
+                         "classes": classes,
+                         "rank": local_terms[0]["rank"],
+                         "tlist": tlist})
+
+    # ---- extend the candidate universe with the side sigs (rest
+    # formations become first-class shared items; 1-factor sigs with a
+    # side-internal label included — their formation is the reduce)
+    for s in sorted(extra_sigs, key=str):
+        if s not in candset:
+            cand.append(s)
+            candset.add(s)
+    for s in extra_sigs:
+        if s not in U:
+            body, cfree_s, cdom_s = canon_record(s)
+            U[s] = {"cfactors": body, "cfree": cfree_s, "cdom": cdom_s}
+            sub_of[s] = []
+
+    # formations per candidate sig (including the added side sigs)
+    forms = {}
+    for s in cand:
+        rec = U[s]
+        blocks = [(idxs, ss, free_in_m, ren_in_m, sgn_in_m) for
+                  idxs, ss, free_in_m, ren_in_m, sgn_in_m in sub_of[s]
+                  if ss in candset]
+        atom_sets = [set(ls) for _, ls in rec["cfactors"]]
+        forms[s] = cover_choices(atom_sets, blocks, rec["cfree"],
+                                 rec["cdom"], ext)
+
+    tchoices = []
+    for t, term in enumerate(terms):
+        blocks = [(idxs, sig, free, ren, sgn) for
+                  idxs, sig, free, ren, sgn in term_entries[t]
+                  if sig in candset]
+        atom_sets = [set(ls) for _, ls in term["factors"]]
+        tchoices.append(cover_choices(atom_sets, blocks,
+                                      list(range(term["rank"])),
+                                      term["dom"], ext))
+
+    # ---- ILP vars: x | y | z | va | u | ml | mr | e | w
+    x_idx = {s: i for i, s in enumerate(cand)}
+    yvars = []
+    for s in cand:
+        for cover, w, f in forms[s]:
+            yvars.append((s, cover, w, f))
+    zvars = []
+    for t in range(len(terms)):
+        for cover, w, f in tchoices[t]:
+            zvars.append((t, cover, w, f))
+
+    avars = []    # biclique activation
+    uvars = []    # (bi, class sigK)
+    mlvars = []   # (bi, li)
+    mrvars = []   # (bi, ri)
+    qvars = []    # (bi, "L"/"R"): side sum emitted iff >= 2 masked
+    evars = []    # (bi, li, ri, t_global, w)
+    for bi, b in enumerate(bics):
+        b["ai"] = len(avars)
+        avars.append(bi)
+        b["qL"] = len(qvars)
+        qvars.append((bi, "L"))
+        b["qR"] = len(qvars)
+        qvars.append((bi, "R"))
+        for sigK, edges in b["classes"].items():
+            b.setdefault("ui", {})[sigK] = len(uvars)
+            uvars.append((bi, sigK))
+        b["mli"] = {}
+        for li in b["left"]:
+            b["mli"][li] = len(mlvars)
+            mlvars.append((bi, li))
+        b["mri"] = {}
+        for ri in b["right"]:
+            b["mri"][ri] = len(mrvars)
+            mrvars.append((bi, ri))
+        b["ei"] = {}
+        for sigK, edges in b["classes"].items():
+            for (li, ri, tl, w) in edges:
+                b["ei"][(li, ri, tl)] = len(evars)
+                evars.append((bi, li, ri, b["tlist"][tl], w))
+
+    nx, ny, nz = len(cand), len(yvars), len(zvars)
+    na_, nu, nml, nmr, ne = len(avars), len(uvars), len(mlvars), \
+        len(mrvars), len(evars)
+    nq = len(qvars)
+
+    # C-012/C-016 sum-orbit clusters over final-lincomb items:
+    # ("z", rep) and ("b", bi) items by identical orbit signature
+    clusters = []
+    if rep_orbit and rep_pout:
+        p_out_of = {ov: po for tt, (ov, po) in rep_pout.items()}
+        items_by_out = defaultdict(list)
+        for t in range(len(terms)):
+            sig = rep_orbit.get(t, (None, None))[1]
+            if sig:
+                items_by_out[rep_pout[t][0]].append(("z", t, sig))
+        for bi, b in enumerate(bics):
+            for sigK in b["classes"]:
+                if sigK:
+                    items_by_out[b["ov"]].append(("b", (bi, sigK),
+                                                  sigK))
+        for ov, items in items_by_out.items():
+            rank_ov = next((rep_meta[tt]["rank"]
+                            for tt, (o2, _po) in rep_pout.items()
+                            if o2 == ov and tt in rep_meta), 0)
+            for ks, sig in orbit_clusters(
+                    [((it[0], it[1]), it[2]) for it in items]):
+                saving = (len(ks) - 1) * len(sig) * p_out_of[ov]
+                saving_wall = (len(ks) - 1) * len(sig) * \
+                    wallmodel.wall_add_unit(p_out_of[ov], rank_ov,
+                                            wall_rates())
+                clusters.append((ks, saving, saving_wall, ov, sig,
+                                 p_out_of[ov], rank_ov))
+
+    nw = len(clusters)
+    n = nx + ny + nz + na_ + nu + nml + nmr + ne + nq + nw
+    a0 = nx + ny + nz
+    u0 = a0 + na_
+    m0 = u0 + nu
+    q0 = m0 + nml + nmr
+    e0 = q0 + nq
+    w0 = e0 + ne
+
+    # ---- pricing (mirrors the family accounting; see docstring)
+    c = np.zeros(n)
+    cf = np.zeros(n)
+    for j, (_, _, w, f) in enumerate(yvars):
+        c[nx + j] = w
+        cf[nx + j] = f
+    for j, (zt, _, w, f) in enumerate(zvars):
+        n_nonid = 0
+        meta = (rep_meta or {}).get(zt)
+        if meta:
+            n_nonid = sum(1 for _lt, pi in meta["members"][1:]
+                          if not all(p == q for p, q in enumerate(pi)))
+        if rep_pout:
+            po = rep_pout[zt][1]
+            rank = rep_meta[zt]["rank"] if meta else 0
+            pw = wallmodel.permute_wall(po, rank, wall_rates())
+            c[nx + ny + j] = w + (wallmodel.wall_add_unit(po, rank,
+                                                          wall_rates())
+                                  * (1 + n_nonid)) + pw * n_nonid
+            cf[nx + ny + j] = f + po * (1 + n_nonid)
+        else:
+            c[nx + ny + j] = w
+            cf[nx + ny + j] = f
+    # per-biclique constants
+    rates = wall_rates()
+    for bi, b in enumerate(bics):
+        r_ = b["rank"]
+        po = rep_pout[b["tlist"][0]][1]
+        _bodyL, cfreeL, cdomL = canon_record(b["sigsL"][b["left"][0]])
+        _bodyR, cfreeR, cdomR = canon_record(b["sigsR"][b["right"][0]])
+        pL = 1
+        for cid in cfreeL:
+            pL *= ext[cdomL[cid]]
+        pR = 1
+        for cid in cfreeR:
+            pR *= ext[cdomR[cid]]
+        # contracted extents: the refined key pins roles+pairing;
+        # contracted positions are the ("ctr", dom) entries of lroles
+        pc = 1
+        for role in b["key"][0]:
+            if role[0] == "ctr":
+                pc *= ext[role[1]]
+        has_contr = 1 if any(role[0] == "ctr" for role in b["key"][0]) \
+            else 0
+        comb_flop = (1 + has_contr) * pc * po
+        pcomb = pc * po
+        if has_contr:
+            comb_wall = 2.0 * pcomb / rates.r_gemm
+        else:
+            comb_wall = 3.0 * pcomb * 8.0 / rates.bw_mul
+        rank_out = r_
+        uL = wallmodel.wall_add_unit(pL, len(cfreeL), rates)
+        uR = wallmodel.wall_add_unit(pR, len(cfreeR), rates)
+        # va: combine + final-lincomb base arg + first-arg-free
+        # adjustments for the two side sums
+        c[a0 + b["ai"]] = comb_wall + \
+            wallmodel.wall_add_unit(po, rank_out, rates)
+        cf[a0 + b["ai"]] = comb_flop + po - pL - pR
+        b["_pL"], b["_pR"], b["_po"] = pL, pR, po
+        b["_comb_flop"] = comb_flop
+        for sigK, ui in b["ui"].items():
+            m = len(sigK)
+            pw = wallmodel.permute_wall(po, rank_out, rates)
+            c[u0 + ui] = m * (wallmodel.wall_add_unit(po, rank_out,
+                                                      rates) + pw)
+            cf[u0 + ui] = m * po
+        for li in b["left"]:
+            c[m0 + b["mli"][li]] = uL
+            cf[m0 + b["mli"][li]] = pL
+        for ri in b["right"]:
+            c[m0 + nml + b["mri"][ri]] = uR
+            cf[m0 + nml + b["mri"][ri]] = pR
+        # side-sum wall: u * (m - 1 + q) per side (1-node sides are
+        # skip-folded into the combine — no op); flops (m-1)*p stay on
+        # the masks + va adjustment (exact in both cases)
+        c[q0 + b["qL"]] = uL
+        c[q0 + b["qR"]] = uR
+        c[a0 + b["ai"]] -= uL + uR
+    for ci, (_items, saving, saving_wall, *_meta) in \
+            enumerate(clusters):
+        c[w0 + ci] = -saving_wall
+        cf[w0 + ci] = -saving
+
+    # ---- rows
+    rows, lb, ub = [], [], []
+
+    def row_():
+        return lil_matrix((1, n))
+
+    # exactly one formation per materialized sig
+    for i, s in enumerate(cand):
+        row = row_()
+        row[0, i] = 1.0
+        for j, (ys, _, _, _) in enumerate(yvars):
+            if ys == s:
+                row[0, nx + j] = -1.0
+        rows.append(row); lb.append(0.0); ub.append(0.0)
+    for j, (ys, cover, _, _) in enumerate(yvars):
+        for b_ in cover:
+            row = row_()
+            row[0, nx + j] = 1.0
+            row[0, x_idx[b_[1]]] = -1.0
+            rows.append(row); lb.append(-np.inf); ub.append(0.0)
+    # term coverage: plain cover OR one biclique edge
+    for t in range(len(terms)):
+        row = row_()
+        for j, (zt, _, _, _) in enumerate(zvars):
+            if zt == t:
+                row[0, nx + ny + j] = 1.0
+        for j, (bi, li, ri, tg, w) in enumerate(evars):
+            if tg == t:
+                row[0, e0 + j] = 1.0
+        rows.append(row); lb.append(1.0); ub.append(1.0)
+    for j, (zt, cover, _, _) in enumerate(zvars):
+        for b_ in cover:
+            row = row_()
+            row[0, nx + ny + j] = 1.0
+            row[0, x_idx[b_[1]]] = -1.0
+            rows.append(row); lb.append(-np.inf); ub.append(0.0)
+    # biclique rows
+    for bi, b in enumerate(bics):
+        ai = a0 + b["ai"]
+        eis = [e0 + b["ei"][k] for k in b["ei"]]
+        # activation threshold: sum e >= 2 va  (B-010's h <= sum r
+        # analog: no member-less activations)
+        row = row_()
+        row[0, ai] = 2.0
+        for ei in eis:
+            row[0, ei] = -1.0
+        rows.append(row); lb.append(-np.inf); ub.append(0.0)
+        # va <= sum ml, va <= sum mr (nonempty sides)
+        row = row_()
+        row[0, ai] = 1.0
+        for li in b["left"]:
+            row[0, m0 + b["mli"][li]] = -1.0
+        rows.append(row); lb.append(-np.inf); ub.append(0.0)
+        row = row_()
+        row[0, ai] = 1.0
+        for ri in b["right"]:
+            row[0, m0 + nml + b["mri"][ri]] = -1.0
+        rows.append(row); lb.append(-np.inf); ub.append(0.0)
+        # masks <= va
+        for li in b["left"]:
+            row = row_()
+            row[0, m0 + b["mli"][li]] = 1.0
+            row[0, ai] = -1.0
+            rows.append(row); lb.append(-np.inf); ub.append(0.0)
+        for ri in b["right"]:
+            row = row_()
+            row[0, m0 + nml + b["mri"][ri]] = 1.0
+            row[0, ai] = -1.0
+            rows.append(row); lb.append(-np.inf); ub.append(0.0)
+        # e = va /\ ml /\ mr (both directions)
+        for sigK, edges in b["classes"].items():
+            ui = u0 + b["ui"][sigK]
+            for (li, ri, tl, w) in edges:
+                ei = e0 + b["ei"][(li, ri, tl)]
+                for other in (ai, m0 + b["mli"][li],
+                              m0 + nml + b["mri"][ri], ui):
+                    row = row_()
+                    row[0, ei] = 1.0
+                    row[0, other] = -1.0
+                    rows.append(row); lb.append(-np.inf); ub.append(0.0)
+                row = row_()
+                row[0, ei] = 1.0
+                row[0, ai] = -1.0
+                row[0, m0 + b["mli"][li]] = -1.0
+                row[0, m0 + nml + b["mri"][ri]] = -1.0
+                rows.append(row); lb.append(-2.0); ub.append(np.inf)
+        # q_side = [sum masks >= 2] per side
+        for side, qv, mvars in (("L", b["qL"],
+                                 [m0 + b["mli"][li] for li in b["left"]]),
+                                ("R", b["qR"],
+                                 [m0 + nml + b["mri"][ri]
+                                  for ri in b["right"]])):
+            Nside = len(mvars)
+            row = row_()
+            row[0, q0 + qv] = 2.0
+            for mv in mvars:
+                row[0, mv] = -1.0
+            rows.append(row); lb.append(-np.inf); ub.append(0.0)
+            # sum_m <= 1 + (N-1)*q  <=>  sum_m - (N-1)q <= 1
+            row = row_()
+            row[0, q0 + qv] = -float(Nside - 1)
+            for mv in mvars:
+                row[0, mv] = 1.0
+            rows.append(row); lb.append(-np.inf); ub.append(1.0)
+        # u <= va; sum_K u <= 1
+        for sigK, ui0 in b["ui"].items():
+            row = row_()
+            row[0, u0 + ui0] = 1.0
+            row[0, ai] = -1.0
+            rows.append(row); lb.append(-np.inf); ub.append(0.0)
+        row = row_()
+        for sigK, ui0 in b["ui"].items():
+            row[0, u0 + ui0] = 1.0
+        rows.append(row); lb.append(-np.inf); ub.append(1.0)
+        # formation linkage: masked side sigs must be formed
+        for li in b["left"]:
+            sig = b["sigsL"][li]
+            if sig in candset:
+                row = row_()
+                row[0, m0 + b["mli"][li]] = 1.0
+                row[0, x_idx[sig]] = -1.0
+                rows.append(row); lb.append(-np.inf); ub.append(0.0)
+        for ri in b["right"]:
+            sig = b["sigsR"][ri]
+            if sig in candset:
+                row = row_()
+                row[0, m0 + nml + b["mri"][ri]] = 1.0
+                row[0, x_idx[sig]] = -1.0
+                rows.append(row); lb.append(-np.inf); ub.append(0.0)
+        # activation => the class's ride exists only if the class is
+        # used; also va <= sum u (the ride class must be chosen when
+        # anything is covered... actually the combine needs no class;
+        # the class selects the orbit ride. Coverage of a rep with
+        # non-empty sig REQUIRES its class: e <= u handles it; a rep
+        # with sigK == () can ride free.)
+    # w_C <= item chosen
+    for ci, (cl_items, _saving, _sw, *_meta) in enumerate(clusters):
+        for kind, idx in cl_items:
+            row = row_()
+            row[0, w0 + ci] = 1.0
+            if kind == "z":
+                for j, (zt, _, _, _) in enumerate(zvars):
+                    if zt == idx:
+                        row[0, nx + ny + j] = -1.0
+            else:
+                row[0, u0 + bics[idx[0]]["ui"][idx[1]]] = -1.0
+            rows.append(row); lb.append(-np.inf); ub.append(0.0)
+
+    ctx = dict(c=c, cf=cf, rows=rows, lb=lb, ub=ub, n=n, nx=nx, ny=ny,
+               nz=nz, nh=0, ns=0, nr=0, nw=nw, h0=a0, s0=a0, r0=a0,
+               w0=w0, a0=a0, u0=u0, m0=m0, q0=q0, e0=e0, nml=nml,
+               nmr=nmr, nq=nq,
+               na_=na_, nu=nu, ne=ne,
+               h_idx={}, s_idx={}, r_idx={}, r_cov={},
+               cand=cand, yvars=yvars, zvars=zvars, hvars=[],
+               svars=[], rvars=[], clusters=clusters,
+               fam_ctx={}, fam_sig={}, U=U, forms=forms,
+               tchoices=tchoices, rchoices={}, sub_of=sub_of,
+               candset=candset, fams={}, fam_sigma={},
+               comb_cost={}, comb_detail={}, terms=terms,
+               rest_info={},
+               ext=ext, rep_meta=rep_meta, rep_pout=rep_pout,
+               rep_orbit=rep_orbit, x_idx=x_idx, t0=t0,
+               additive="biclique", bics=bics)
+    byte_accounting_biclique(ctx)
+    return ctx
+
+
+def byte_accounting_biclique(ctx):
+    """C-023 byte accounting for the biclique layer (same hard
+    self-check): per-decision-var bytes-moved/live mirrors emission
+    exactly (two side-sum lincombs + one combine + final args +
+    orbit-ride permutes per active biclique)."""
+    terms = ctx["terms"]
+    ext = ctx["ext"]
+    rep_meta = ctx["rep_meta"] or {}
+    rep_pout = ctx["rep_pout"] or {}
+    nx, ny = ctx["nx"], ctx["ny"]
+    a0, u0, m0, e0, w0 = ctx["a0"], ctx["u0"], ctx["m0"], ctx["e0"], \
+        ctx["w0"]
+    nml = ctx["nml"]
+    n = ctx["n"]
+    rates = wall_rates()
+
+    def _b(labels, dom):
+        p = 1
+        for l in labels:
+            p *= ext[dom[l]]
+        return 8.0 * p
+
+    def _t(bytes_, rank):
+        if rank >= 5:
+            bw = rates.bw_hi_in if bytes_ <= rates.l3_bytes \
+                else rates.bw_hi_out
+        else:
+            bw = rates.bw_lo_in if bytes_ <= rates.l3_bytes \
+                else rates.bw_lo_out
+        return bytes_ / bw
+
+    cb = np.zeros(n)
+    ct = np.zeros(n)
+    cbi = np.zeros(n)
+    live = np.zeros(n)
+
+    def acc(idx, b, rank, lv=0.0):
+        cb[idx] += b
+        ct[idx] += _t(b, rank)
+        if b <= rates.l3_bytes:
+            cbi[idx] += b
+        live[idx] += lv
+
+    # resident inputs (const) + final output writes
+    tb = {}
+    for term in terms:
+        for tid, ls in term["factors"]:
+            tb[tid] = max(tb.get(tid, 0.0), _b(ls, term["dom"]))
+    resident = sum(tb.values())
+    p_out_of = {}
+    for t, (ov, po) in rep_pout.items():
+        p_out_of[ov] = po
+    rank_of = {t: rep_meta.get(t, {}).get("rank", 0)
+               for t in rep_pout}
+    traffic_const = sum(8.0 * po for po in p_out_of.values())
+    live_const = resident + traffic_const
+
+    def n_nonid(t):
+        meta = rep_meta.get(t)
+        if not meta:
+            return 0
+        return sum(1 for _lt, pi in meta["members"][1:]
+                   if not all(p == q for p, q in enumerate(pi)))
+
+    def tree_acc(idx, atoms, out_labels, dom, orders, root_bytes,
+                 emit_order=None):
+        b, t, bi, il = dp_tree_traffic(atoms, out_labels, dom, ext,
+                                       orders, emit_order)
+        cb[idx] += b
+        ct[idx] += t
+        cbi[idx] += bi
+        emitted = b > 0.0
+        live[idx] += il + (root_bytes if emitted else 0.0)
+        return b
+
+    for j, (ys, cover, _w, _f) in enumerate(ctx["yvars"]):
+        rec = ctx["U"][ys]
+        atoms = _cover_atoms([set(ls) for _, ls in rec["cfactors"]],
+                             cover)
+        rb = _b(sorted(rec["cfree"]), rec["cdom"])
+        tree_acc(nx + j, atoms, list(rec["cfree"]), rec["cdom"],
+                 cover_leaf_orders(cover, rec["cfactors"]), rb)
+    for j, (zt, cover, _w, _f) in enumerate(ctx["zvars"]):
+        term = terms[zt]
+        atoms = _cover_atoms([set(ls) for _, ls in term["factors"]],
+                             cover)
+        rb = 0.0
+        if rep_pout:
+            ov, po = rep_pout[zt]
+            rb = po * 8.0
+        tree_acc(nx + ny + j, atoms, list(range(term["rank"])),
+                 term["dom"], cover_leaf_orders(cover, term["factors"]),
+                 rb)
+        if rep_pout:
+            ov, po = rep_pout[zt]
+            rank = rank_of[zt]
+            nn = n_nonid(zt)
+            acc(nx + ny + j, po * 8.0 * (1 + nn), rank)
+            acc(nx + ny + j, po * 16.0 * nn, rank, lv=po * 8.0 * nn)
+    # biclique instances
+    for bi, b in enumerate(ctx["bics"]):
+        r_ = b["rank"]
+        po = b["_po"]
+        pL, pR = b["_pL"], b["_pR"]
+        _bodyL, cfreeL, cdomL = canon_record(b["sigsL"][b["left"][0]])
+        _bodyR, cfreeR, cdomR = canon_record(b["sigsR"][b["right"][0]])
+        rankL, rankR = len(cfreeL), len(cfreeR)
+        ai = a0 + b["ai"]
+        # va: side-sum output writes + combine traffic + final base arg
+        q0_ = ctx["q0"]
+        # side-sum writes happen iff >= 2 masked nodes (else the
+        # single node is folded into the combine — no sum op); the
+        # exact per-side traffic is p*8*(sum_m - 1 + q): masks carry
+        # p*8 (sum reads), va carries -p*8 per side, q carries
+        # 2*p*8 (write + the 1-node correction)
+        acc(q0_ + b["qL"], 2 * pL * 8.0, rankL, lv=pL * 8.0)
+        acc(q0_ + b["qR"], 2 * pR * 8.0, rankR, lv=pR * 8.0)
+        acc(ai, -pL * 8.0 - pR * 8.0, r_)   # 1-node side correction
+        comb_b = pL * 8.0 + pR * 8.0 + po * 8.0
+        acc(ai, comb_b, r_, lv=po * 8.0)     # combine reads + write
+        acc(ai, po * 8.0, r_)                # final-lincomb base arg
+        for sigK, ui in b["ui"].items():
+            m = len(sigK)
+            # ride: per perm one permute op (read+write = 2*po*8)
+            # plus one final-lincomb arg read per ride (po*8)
+            acc(u0 + ui, 2 * po * 8.0 * m, r_, lv=po * 8.0 * m)
+            acc(u0 + ui, po * 8.0 * m, r_)   # final args for rides
+        for li in b["left"]:
+            acc(m0 + b["mli"][li], pL * 8.0, rankL)
+        for ri in b["right"]:
+            acc(m0 + nml + b["mri"][ri], pR * 8.0, rankR)
+    # w vars (clusters): same item-generic accounting as the family path
+    for ci, (ks, _sv, _sw, ov, sig, po, rank) in \
+            enumerate(ctx["clusters"]):
+        k = len(ks)
+        m = len(sig)
+        tr = po * 8.0 * ((k + 1) - (k - 1) * (1 + m) - 2 * (k - 1) * m)
+        acc(w0 + ci, tr, rank)
+        live[w0 + ci] += po * 8.0 * ((1 + m) - k * m)
+
+    ctx["cb"] = cb
+    ctx["ct"] = ct
+    ctx["cbi"] = cbi
+    ctx["live_vec"] = live
+    ctx["live_const"] = live_const
+    ctx["traffic_const"] = traffic_const
+    ctx["resident_bytes"] = resident
+    ctx["flop_const"] = float(sum(p_out_of.values()))
+
+
+def bc_descriptors(ctx, xs):
+    """sol["bc"] for a biclique-layer solution: per ACTIVE biclique,
+    the masked sides with coeffs and per-node axis->frame-position
+    maps; the role frames + pairing (the combine namespace is built
+    from roles, no rens); and the orbit-ride signature of the used
+    class. Also sol["bc_all"]: the cluster-candidate item list."""
+    a0, u0, m0 = ctx["a0"], ctx["u0"], ctx["m0"]
+    nml = ctx["nml"]
+
+    descs = []
+    bc_all = []
+    for bi, b in enumerate(ctx["bics"]):
+        if xs[a0 + b["ai"]] < 0.5:
+            for sigK in b["classes"]:
+                if sigK:
+                    bc_all.append({"ov": b["ov"], "tag": (bi, sigK),
+                                   "sigK": sigK})
+            continue
+        frameL, frameR, pairing = b["key"]
+        left = [(b["sigsL"][li], b["alpha"][li],
+                 bc_node_axis_fp(b["sigsL"][li], b["rolesL"][li], frameL,
+                                 formed=b["sigsL"][li] in ctx["candset"]))
+                for li in b["left"]
+                if xs[m0 + b["mli"][li]] > 0.5]
+        right = [(b["sigsR"][ri], b["beta"][ri],
+                  bc_node_axis_fp(b["sigsR"][ri], b["rolesR"][ri], frameR,
+                                  formed=b["sigsR"][ri] in ctx["candset"]))
+                 for ri in b["right"]
+                 if xs[m0 + nml + b["mri"][ri]] > 0.5]
+        sigK_used = next((sigK for sigK, ui in b["ui"].items()
+                          if xs[u0 + ui] > 0.5), None)
+        descs.append({"ov": b["ov"], "rank": b["rank"],
+                      "left": left, "right": right,
+                      "frameL": frameL, "frameR": frameR,
+                      "pairing": pairing,
+                      "orbit_sig": list(sigK_used or ()),
+                      "tag": (bi, sigK_used),
+                      "nonid_plain": []})
+        for sigK in b["classes"]:
+            if sigK:
+                bc_all.append({"ov": b["ov"], "tag": (bi, sigK),
+                               "sigK": sigK})
+    return descs, bc_all
+
+
+def bc_node_axis_fp(sig, roles_c, frame, formed=None):
+    """C-023: frame position per axis of a biclique node's VALUE.
+    roles_c = the node's canonical-order role vector (per canonical
+    free position); frame = the graph's sorted role tuple. Formed
+    values (sig formed via x/y) are emitted in sorted-cfree order;
+    raw-tensor singletons keep their native body order. Occurrence
+    ranks disambiguate repeated roles."""
+    body, cfree, _cd = canon_record(sig)
+    if formed is None:
+        formed = len(body) > 1
+    fp = []
+    occ = {}
+
+    def fi_of(pos):
+        role = roles_c[pos]
+        k = occ.get(role, 0)
+        occ[role] = k + 1
+        return [i for i, r2 in enumerate(frame) if r2 == role][k]
+
+    if formed:
+        for j in range(len(cfree)):
+            fp.append(fi_of(j))
+    else:
+        for c in body[0][1]:
+            fp.append(fi_of(list(cfree).index(c)))
+    return fp

@@ -962,3 +962,76 @@ peak is already at/near the joint optimum — the position layer buys
 nothing on the bench corpus, but peak is now a NATIVE currency
 (exact, position-encoded, emission-realizable, self-checked) for
 realistic sizes where intermediates dominate.
+
+## C-023 unified biclique additive layer — LANDED, default (2026-12-04)
+
+The family machinery (sum_group_candidates + h/r/s/w) is REPLACED by
+the biclique mask encoding as the lattice ILP's additive layer
+(JS_ADDITIVE=family keeps the old path for regression comparison;
+solve_problem default flipped after the all-green parity battery).
+
+GENERATION (biclique_gen.py, per output pod, unconditional):
+GraphKey-grouped term-bipartition graphs; maximal bicliques by
+closure enumeration over the SMALLER side (the old left-closure DFS
+hung on ccsd_lambda's 40-node-left graph — measured). Rank-one filter
+over sign-exact per-edge weights w(li,ri,t) = c_eff(t)·s_L·s_R (the
+old coeff·st[t] folding was wrong in general). GraphKey v3 = (sorted
+role multiset per side, role-level contracted pairing) — MEASURED
+necessity: v0 (domain patterns) mixed incompatible frames (axes
+misassigned across terms, ccd); v1 (ordered role tuples) split
+family-compatible rests apart (ccd family over reps {2,6} lost,
++0.8% ccd regression); v3 recovers all family structures (per-pod
+coverage of every battery-optimal family verified) AND adds the
+rectangular/left-sum class. Nodes split by (sig, canonical-order role
+vector); a sig with two role assignments becomes two nodes.
+
+SELECTION (lattice ILP): activation bit va + per-side masks ml/mr +
+edge vars e = va∧ml∧mr (FORCED both ways — the combine physically
+computes the whole selected rectangle; coverage rows count e) +
+per-orbit-class use bits u (Σ_K u ≤ 1 per biclique — the C-016 ride
+is sound within one class; class-splitting subsumes the family's
+signature split) + q-side indicators ([Σm ≥ 2] per side) for exact
+skip-fold pricing. Side sigs not already candidates join the
+formation universe (1-factor sigs with side-internal labels become
+reduce formations). Term-orbit signs fold into edge weights (c_eff);
+identity members ride free; non-identity members ride the combine
+output via the class's orbit signature (always consistent within a
+class — the B-006 standalone plain evals are GONE from this path).
+
+EMISSION: inline per pod in emit_global (sol["bc"] descriptors) — NO
+splice. Per-arg input labels absorb per-node axis orders (truthmill
+args are positional — read in expand.rs). 1-node sides skip-fold into
+the combine's coeff. Defects caught by the falsifiability cycle (all
+measured, all fixed): mask-index dict-comprehension aliasing (ml/mri
+all mapped to one var), q-row sign error, syn-label clobber on crossed
+pairings (ccsd_lambda combine degenerated to ~0), comb_dom built
+frame-position-wise while gin is axis_fp-permuted (ValueInterface-
+Mismatch), edge_rens keyed per-graph-id colliding across graphs.
+
+PRICING PARITY GATE (the entry's hard gate): full battery, all
+self-checks EXACT (flops/traffic/live deltas 0.0 everywhere, train +
+fixtures + held-out), oracle green: trials/20261204-191450 (env
+JS_ADDITIVE=biclique) and trials/20261204-200235 (default flip).
+mp3 0.6564 | ccd 0.9919 | ccsd 0.9348 | adc2 1.000000 — train
+scoreboard REPRODUCED EXACTLY. Nosym: ccsd 1.3191 (family: 1.3226,
+better). Held-out: lambda 0.9288 (parity), eom 0.9418 (family 0.9440,
+better), ccsd_t 0.4100 (parity). Wall (model): ccsd 0.9198 (family
+0.9332 — the biclique structure is wall-BETTER at equal flops), eom
+1.0345 (1.0554, better).
+
+VALIDATION METRIC (the entry's question): rectangles DO activate —
+the ccsd wall optimum uses 4 multi-left/masked-rectangular bicliques
+(2x1 left-sums — the family-impossible shape). In pure cost space
+(flop objective, oracle-verified emission): ccsd 0.93199 with 6
+multi-left activations vs 0.9348 — the rectangular/left-sum class
+buys ~0.3% on ccsd; zero on mp3/ccd/adc2 (no rectangles exist there —
+universe measurement stands).
+
+C-021 PHASE 2 (mono) FIXED alongside: the splice bug is gone by
+construction (inline emission), and the real mono-side defect was
+found by the deterministic repro (workers=1, seed 0,
+MONO_MIN_BICLIQUES=2): biclique edge term indices were pod-LOCAL but
+the coverage rows are GLOBAL — reps double-covered (oracle False,
+flops ratio 103 pre-fix because the cap row missed the biclique
+flops... post-fix: oracle True, flops within cap). ccsd mono ramp
+with 3 active bicliques verifies.

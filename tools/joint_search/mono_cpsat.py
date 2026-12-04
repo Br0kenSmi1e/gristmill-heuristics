@@ -647,19 +647,20 @@ class Mono:
             r_ = pod["rank"]
             tms = [self.bp["all_terms"][pod["rep_base"] + k]
                    for k in range(len(pod["groups"]))]
-            graphs, bics, keyids, rens = biclique_gen.build_layer1(
-                tms, ext)
-            if not hasattr(self, "_brens"):
-                self._brens = {}
-            self._brens.update(rens)
-            left_map = {k: {v: k2 for k2, v in g["left"].items()}
-                        for k, g in graphs.items()}
-            right_map = {k: {v: k2 for k2, v in g["right"].items()}
-                         for k, g in graphs.items()}
+            # identity-perm members fold into the effective coeff
+            # (c_eff); non-identity members are emitted as standalone
+            # plain evals (B-006 pattern) via nonid_plain
+            c_eff = [self.bp["rep_orbit"][pod["rep_base"] + k][0]
+                     for k in range(len(pod["groups"]))]
+            graphs, bics, _kids = \
+                biclique_gen.build_layer1(tms, ext, c_eff=c_eff)
             for b in bics:
                 g = b["graph"]
-                Ls = {v: k for k, v in g["left"].items()}
-                Rs = {v: k for k, v in g["right"].items()}
+                # v3: node keys are (sig, canonical-order role vector)
+                Ls = {li: k[0] for k, li in g["left"].items()}
+                Rs = {ri: k[0] for k, ri in g["right"].items()}
+                rolesL = {li: k[1] for k, li in g["left"].items()}
+                rolesR = {ri: k[1] for k, ri in g["right"].items()}
                 # side sig availability: formation (candidate) or
                 # singleton tensor
                 def side_ok(sig):
@@ -672,12 +673,18 @@ class Mono:
                 if not all(side_ok(Rs[ri]) for ri in b["right"]):
                     continue
                 bi = len(self.bc)
+                # edges carry GLOBAL rep indices (the coverage rows are
+                # global — the local/global mismatch was the C-021
+                # phase-2 double-coverage bug, measured: reps 41-44
+                # covered twice on ccsd MONO_MIN_BICLIQUES=2)
                 ent = {
                     "ov": ov, "rank": r_, "left": b["left"],
                     "right": b["right"], "Ls": Ls, "Rs": Rs,
+                    "rolesL": rolesL, "rolesR": rolesR,
                     "alpha": b["alpha"], "beta": b["beta"],
-                    "edges": b["edges"], "key": b["key"],
-                    "keyids": keyids[b["key"]],
+                    "edges": [(li, ri, pod["rep_base"] + tl, w)
+                              for (li, ri, tl, w) in b["edges"]],
+                    "key": b["key"],
                     "terms": b["terms"], "pod": pod,
                     "bi": bi}
                 # allocate bc vars inline (activation, masks, edges)
@@ -801,6 +808,11 @@ class Mono:
         if self.cap is not None:
             model.add(sum(int(ctx["cf"][j]) * X[j] for j in range(n0))
                       <= int(self.cap))
+        # test knob: force >= k active bicliques (deterministic
+        # multi-biclique emission repro for the C-023 inline path)
+        minbc = int(os.environ.get("MONO_MIN_BICLIQUES", "0"))
+        if minbc and self.bc:
+            model.add(sum(X[ent["va"]] for ent in self.bc) >= minbc)
 
         # ---- scheduling layer
         nops = len(self.ops)
@@ -1026,259 +1038,7 @@ class Mono:
         return res, solver, X
 
     # ----------------------------- emit + verify
-    def emit_with_bicliques(self, prog, solver, X):
-        """Splice active biclique covers into the emitted program:
-        append side-sum lincombs + combines per active biclique and add
-        each combine as a contribution to its output's final lincomb.
-        (The biclique-covered terms were never z/r-covered, so
-        emit_global left them out; this is the emission of the mask
-        hierarchy's selections.)"""
-        from fractions import Fraction
-        ctx = self.ctx
-        ext = self.ext
-        values = prog["values"]
-        # sig -> emitted value id map (formations are emitted first);
-        # collision-check by (output labels, #inputs)
-        _sigmap = {}
-        for vi, v in enumerate(values):
-            if "Einsum" not in v:
-                continue
-            code = v["Einsum"]["code"]
-            key = tuple(code["output"])
-            _sigmap.setdefault(key, []).append(vi)
-
-        # sig -> emitted value id, by replaying emit_global's formation
-        # section exactly (formations are emitted first, in sorted
-        # factor-count order, so replay ids match the program's)
-        _sig_ref = {}
-
-        def _replay_formations(sol):
-            scratch = []
-            for s in sorted(sol["x"], key=lambda s: len(ctx["U"][s][
-                    "cfactors"])):
-                rec = ctx["U"][s]
-                cover = sol["y"][s]
-                used = frozenset().union(*(b[0] for b in cover)) \
-                    if cover else frozenset()
-                leaf_info = []
-                fsign = 1
-                for (idxs, subsig, _free, ren, bsgn) in cover:
-                    fsign *= bsgn
-                    bref, border = _sig_ref[subsig]
-                    ren_inv = {v: k for k, v in ren.items()}
-                    leaf_info.append((bref, tuple(ren_inv[c]
-                                                  for c in border)))
-                for i, (tid, ls) in enumerate(rec["cfactors"]):
-                    if i not in used:
-                        leaf_info.append(({"Tensor": tid}, tuple(ls)))
-                ref, out = proto.emit_binary_tree(
-                    scratch, leaf_info, list(rec["cfree"]), rec["cdom"],
-                    ext, sign=fsign)
-                _sig_ref[s] = (ref, out)
-
-        def _sig_value(sig):
-            if sig not in _sig_ref:
-                _replay_formations(self._last_sol)
-            return _sig_ref[sig][0]
-        for ent in self.bc:
-            if solver.value(X[ent["va"]]) < 0.5:
-                continue
-            ov = ent["ov"]
-            pod = ent["pod"]
-            r_ = ent["rank"]
-            ent["_ops"] = []
-            new_vals = []
-            for side in ("L", "R"):
-                sig_map = ent["Ls"] if side == "L" else ent["Rs"]
-                mask = ent["ml"] if side == "L" else ent["mr"]
-                coeffs = ent["alpha"] if side == "L" else ent["beta"]
-                inputs, args, coeffs_out = [], [], []
-                # shared frame = the FIRST selected sig's canonical
-                # cfree/cdom; all sigs in a GraphKey share the free-label
-                # pattern, so the sum's interface domains match
-                # positionally (the family S-sum pattern)
-                fname = "_frameL" if side == "L" else "_frameR"
-                if not ent.get(fname):
-                    for n2 in (ent["left"] if side == "L"
-                               else ent["right"]):
-                        if solver.value(X[mask[n2]]) >= 0.5:
-                            _sig0 = sig_map[n2]
-                            _body, cfree, cdom = proto.canon_record(
-                                _sig0)
-                            ent[fname] = (list(cfree), dict(cdom))
-                            ent["_sig" + fname[6]] = _sig0
-                            break
-                frame, fdom = ent[fname]
-                for n in ent["left"] if side == "L" else ent["right"]:
-                    if solver.value(X[mask[n]]) < 0.5:
-                        continue
-                    sig = sig_map[n]
-                    body, cfree, cdom = proto.canon_record(sig)
-                    if len(body) == 1:
-                        tid, ls = body[0]
-                        sgn = proto.canon_full(
-                            [body[0]], cdom, set(cfree))[2] \
-                            if proto.SYMS else 1
-                        ref = {"Tensor": tid}
-                        cur = list(ls)
-                        coeffs_out.append(Fraction(coeffs[n]) * sgn)
-                    else:
-                        ref = _sig_value(sig)
-                        cur = list(cfree)
-                        coeffs_out.append(Fraction(coeffs[n]))
-                    # positional relabeling (the family's S-sum
-                    # pattern): the lincomb reads each arg's axes
-                    # positionally under the shared frame's ids — no
-                    # permute needed; canonical orders correspond
-                    # role-wise within a GraphKey
-                    args.append(ref)
-                    inputs.append(list(frame))
-                vid = len(ent["_ops"])
-                ent["_ops"].append({"LinComb": {
-                    "coeff": [[c.numerator, c.denominator]
-                              for c in coeffs_out],
-                    "code": {"inputs": inputs,
-                             "output": list(frame),
-                             "domains": {str(l): fdom[l]
-                                        for l in frame}},
-                    "args": args}})
-                new_vals.append(vid)
-            cfreeL, cdomL = ent["_frameL"]
-            cfreeR, cdomR = ent["_frameR"]
-            tdom = {}
-            for _tm in pod["terms"]:
-                tdom.update(_tm["dom"])
-
-            def _gin(frame, cdom, side, sig):
-                """Returns (labels, label_doms) for the combine input:
-                output-position canonical positions keep their term ids
-                (pod output ids, pod dom); internal positions get a
-                per-biclique synthetic id with the canonical position's
-                domain."""
-                # canonical position c in the frame: an output position
-                # iff its ren maps to a pod output id (< r); internal
-                # positions get a per-biclique synthetic id. The ren is
-                # keyed by (key, side, sig) — rens from OTHER keys map
-                # the same canonical positions to different term ids
-                # (measured failure)
-                ren = self._brens.get((ent["key"], side, sig), {})
-                ren_inv = {v: k for k, v in ren.items()}
-                # every canonical position maps to the first covered
-                # term's term-space id via ren_inv (the family
-                # first_ren_inv pattern); the renaming is
-                # domain-preserving by canonicalization
-                out = []
-                outd = {}
-                for c in frame:
-                    tid = ren_inv.get(c, c)
-                    out.append(tid)
-                    outd[str(tid)] = tdom.get(tid, cdom[c])
-                return out, outd
-
-            ginL, domL = _gin(cfreeL, cdomL, "L",
-                              ent.get("_sigL", ent["Ls"][ent["left"][0]]))
-            ginR, domR = _gin(cfreeR, cdomR, "R",
-                              ent.get("_sigR", ent["Rs"][ent["right"][0]]))
-            comb_dom = dict(domL)
-            comb_dom.update(domR)
-            for p in range(r_):
-                comb_dom[str(p)] = tdom[p]
-            vidc = len(ent["_ops"])
-            ent["_ops"].append({"Einsum": {
-                "coeff": [1, 1],
-                "code": {"inputs": [ginL, ginR],
-                         "output": list(range(r_)),
-                         "domains": comb_dom},
-                "args": [{"Value": ("local", new_vals[0])},
-                         {"Value": ("local", new_vals[1])}]}})
-            ent["emit_cid"] = vidc
-        # splice per output: insert each active biclique's ops BEFORE
-        # its pod's final lincomb (programs must be topologically
-        # ordered — appending after created forward refs, measured)
-        by_pod = {}
-        for ent in self.bc:
-            if "emit_cid" not in ent:
-                continue
-            oi = [i for i, pod in enumerate(self.bp["per_out"])
-                  if pod["ov"] == ent["ov"]][0]
-            by_pod.setdefault(oi, []).append(ent)
-        out_positions = sorted(prog["outputs"])
-        insert_at = {}   # position -> list of (ops, combine_local_idx,
-                         # final args to append)
-        for oi, pos in enumerate(out_positions):
-            if oi in by_pod:
-                insert_at[pos] = by_pod[oi]
-        new_values = []
-        remap = {}
-        pending = {}
-        for pos in sorted(insert_at):
-            pending[pos] = insert_at[pos]
-        inserted_map = {}
-        for old_i, v in enumerate(values):
-            if old_i in pending:
-                for ent in pending[old_i]:
-                    base = len(new_values)
-                    ent["_base"] = base
-                    for oj, op in enumerate(ent["_ops"]):
-                        new_values.append(op)
-                        inserted_map[(ent["bi"], oj)] = base + oj
-                    # renumber the inserted ops' internal Value refs
-            remap[old_i] = len(new_values)
-            if os.environ.get("SPLICE_DEBUG"):
-                print(f"[splice] old {old_i} -> new {len(new_values)} "
-                      f"(pending at {sorted(pending)})",
-                      file=sys.stderr)
-            new_values.append(v)
-        # renumber remaining refs — ONCE each, tracked to avoid the
-        # double-remap bug (an arg value that coincides with an old
-        # index must not be remapped twice; measured: 71->74->77)
-        done_refs = set()
-        for nv, v in enumerate(new_values):
-            key = "Einsum" if "Einsum" in v else "LinComb"
-            for ai, a in enumerate(v[key]["args"]):
-                if "Value" in a and (nv, ai) in done_refs and \
-                        os.environ.get("SPLICE_DEBUG") and \
-                        a["Value"] in remap:
-                    print(f"[renumber-SKIP] nv={nv} ai={ai} would re-remap "
-                          f"{a['Value']} -> {remap[a['Value']]}",
-                          file=sys.stderr)
-                if "Value" in a and (nv, ai) not in done_refs and \
-                        a["Value"] in remap:
-                    if os.environ.get("SPLICE_DEBUG") and a["Value"] > 60:
-                        print(f"[renumber] nv={nv} ai={ai}: "
-                              f"{a['Value']} -> {remap[a['Value']]}",
-                              file=sys.stderr)
-                    a["Value"] = remap[a["Value"]]
-                    done_refs.add((nv, ai))
-        # THEN resolve local refs of the inserted blocks (must run
-        # AFTER the global pass so they aren't re-remapped)
-        for ent in self.bc:
-            base = ent.get("_base")
-            if base is None:
-                continue
-            for oj in range(len(ent["_ops"])):
-                nv = base + oj
-                key = "Einsum" if "Einsum" in new_values[nv] \
-                    else "LinComb"
-                for a in new_values[nv][key]["args"]:
-                    if "Value" in a and isinstance(a["Value"], tuple):
-                        a["Value"] = base + a["Value"][1]
-        # patch final lincombs (now at remapped positions)
-        for oi, ents in ((oi2, by_pod.get(oi2)) for oi2 in by_pod):
-            pos = out_positions[oi]
-            fin = remap[pos]
-            for ent in ents:
-                cid_new = inserted_map[(ent["bi"], ent["emit_cid"])]
-                d = new_values[fin]["LinComb"]
-                d["coeff"].append([1, 1])
-                d["code"]["inputs"].append(list(range(ent["rank"])))
-                d["args"].append({"Value": cid_new})
-        prog["values"] = new_values
-        prog["outputs"] = [remap[p] for p in prog["outputs"]]
-        return new_values
-
-    # ----------------------------- emit + verify
-    def emit_and_check(self, chosen):
+    def emit_and_check(self, chosen, solver=None, X=None):
         ctx = self.ctx
         nx, ny = ctx["nx"], ctx["ny"]
         h0, r0 = ctx["h0"], ctx["r0"]
@@ -1296,11 +1056,55 @@ class Mono:
                   for j, (g, t, ci) in enumerate(ctx["rvars"])
                   if r0 + j in cs},
         }
+        if solver is not None:
+            sol["bc"] = self.biclique_descriptors(solver, X)
         pack = {"sol": sol, "U": ctx["U"], "all_terms": self.bp[
             "all_terms"], "per_out": self.bp["per_out"]}
         prog = proto.emit_global(pack, self.ext)
         self._last_sol = sol
         return prog
+
+    def biclique_descriptors(self, solver, X):
+        """sol["bc"] descriptors for the ACTIVE bicliques (inline
+        per-pod emission in proto.emit_global — the splice is gone).
+        v3 schema: role frames + pairing + per-node axis->frame maps
+        (proto.bc_node_axis_fp); non-identity orbit members of covered
+        reps are emitted as standalone plain evals (B-006 pattern).
+        """
+        from fractions import Fraction
+        descs = []
+        for ent in self.bc:
+            if solver.value(X[ent["va"]]) < 0.5:
+                continue
+            frameL, frameR, pairing = ent["key"]
+            left = [(ent["Ls"][n], Fraction(ent["alpha"][n]),
+                     proto.bc_node_axis_fp(ent["Ls"][n],
+                                           ent["rolesL"][n], frameL))
+                    for n in ent["left"]
+                    if solver.value(X[ent["ml"][n]]) >= 0.5]
+            right = [(ent["Rs"][n], Fraction(ent["beta"][n]),
+                      proto.bc_node_axis_fp(ent["Rs"][n],
+                                            ent["rolesR"][n], frameR))
+                     for n in ent["right"]
+                     if solver.value(X[ent["mr"][n]]) >= 0.5]
+            cov = [(li, ri, t) for (li, ri, t), ce in ent["ce"].items()
+                   if solver.value(X[ce]) >= 0.5]
+            if not left or not right or not cov:
+                continue
+            pod = ent["pod"]
+            nonid = []
+            for (_li, _ri, t) in cov:
+                _sig, members = pod["groups"][t - pod["rep_base"]]
+                for mt in members[1:]:
+                    pi = pod["perms"][mt]
+                    if not all(p == q for p, q in enumerate(pi)):
+                        nonid.append(mt)
+            descs.append({"ov": ent["ov"], "rank": ent["rank"],
+                          "left": left, "right": right,
+                          "frameL": frameL, "frameR": frameR,
+                          "pairing": pairing,
+                          "nonid_plain": sorted(set(nonid))})
+        return descs
 
 
 def _repr_key(cover):
@@ -1321,8 +1125,7 @@ def main():
     if "makespan_s" in res:
         print(f"makespan {res['makespan_s']:.6f}s "
               f"(bound {res['bound_s']:.6f}s)")
-        prog = mono.emit_and_check(res["chosen"])
-        prog["values"] = mono.emit_with_bicliques(prog, solver, X)
+        prog = mono.emit_and_check(res["chosen"], solver, X)
         cpath = os.path.join(HERE, "out",
                              f"{prob_name}_mono_{curve}.json")
         json.dump(prog, open(cpath, "w"))

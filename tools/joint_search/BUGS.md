@@ -199,3 +199,41 @@ fixture, fix, regression pointer. CLOSED entries kept for audit.
 - fix: one entry per rep per key (first match kept).
 - side effect: ccsd no-sym improved 1.5047 → 1.3227 (deduped pricing).
 - regression: full battery + held-out sweep.
+
+## B-012 mono phase-2 double coverage (pod-local vs global term ids) [CLOSED]
+- symptom: mono_cpsat with active bicliques (MONO_MIN_BICLIQUES=2,
+  workers=1, seed 0, deterministic) emits a program failing
+  truthmill::verify on ccsd; flops ratio 103 (the cap row missed the
+  biclique flops because the coverage rows missed them too).
+- mechanism (VERIFIED by residual decomposition + coverage dump): the
+  biclique edge term indices were pod-LOCAL (biclique_gen indexes per
+  pod) but the extended coverage row compared them against GLOBAL rep
+  indices — so biclique-covered reps were also z/r-covered (doubled in
+  the output), and the terms the coverage row THOUGHT were
+  biclique-covered got nothing. Measured: reps {41,42,43,44} both
+  r-covered and biclique-covered; residual = exactly the doubled/missed
+  terms.
+- fix: edges carry global rep indices at _build_bicliques; descriptors
+  convert back for group lookups.
+- regression: deterministic repro above (mono_dbg) now oracle-green
+  with 3 active bicliques.
+
+## B-013 C-023 emission defects (found and fixed during bring-up) [CLOSED]
+All caught by the hard self-check / oracle during C-023 development;
+fixed before landing; recorded for the audit:
+- frame-unsound GraphKeys: v0 (domain patterns) mixed incompatible
+  frames (ccd verify fail); v1 (ordered roles) over-split (ccd {2,6}
+  family lost). v3 = sorted role multisets + role pairing — verified
+  to cover every battery-optimal family per pod.
+- edge_rens keyed by per-graph node ids collided across graphs
+  (EinsumOutputNotInput); superseded by the role-frame design (no rens).
+- mask-index dict comprehension evaluated len() once (all mask bits of
+  a biclique aliased one var — 65536-flop self-check residual on ccd).
+- q-indicator row sign error (q stayed 0 with 2 masked nodes — traffic
+  delta 8MB on ccd).
+- syn-label clobber on crossed pairings ((0,1),(1,0)): a shared
+  position->label dict overwrote; ccsd_lambda combine degenerated to
+  ~0. Fixed with per-side maps.
+- singleton side reads need per-arg input labels (native axis order !=
+  frame order); comb_dom must be built from the gin labels' actual
+  roles (not frame positions) when a side is skip-folded.

@@ -17,7 +17,19 @@ gristmill baselines (benches/candidates/*_gristmill.json).
 ILP objective == emitted price − const on all four (residual ≤ 8.2K FLOPs
 on ccsd). ILP status 0 (exact) everywhere; build ≤ 2 s at 63 terms.
 
+## Current (20261204-200235, C-023 default)
+
+trials/20261204-200235.jsonl — biclique additive layer AS DEFAULT,
+all gates green. Train: mp3 0.6564 | ccd 0.9919 | ccsd 0.9348 | adc2
+1.000000 (tie, C-014). Cost-space flop-objective ccsd: 0.93199
+(verified — the rectangular/left-sum class). Held-out: lambda 0.9288,
+eom 0.9418 (was 0.9440), ccsd_t 0.4100. Wall-model: ccsd 0.9198
+(was 0.9332), eom 1.0345 (was 1.0554).
+
 ## Milestone history
+
+- 20261204-200235: C-023 biclique layer LANDED as default + C-022
+  position-encoded peak memory (peakpos.py + jointpos.py).
 
 - 20261104-201700: dead-code sweep (sum_orbit_clusters superseded).
 - 20261104-201217: C-016 orbit-consistent families + signature-class
