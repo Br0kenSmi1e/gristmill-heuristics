@@ -907,3 +907,58 @@ encoding: schedule the ILP CHOICE variables (y/z/r/h × level × quota) —
 a choice fixes its label set, so duration(choice, quota) is a build-time
 constant and the objective stays linear (C_max = Σ D_level). Next session
 starts at Stage A (per-op time_i(k) from calibration rates).
+
+## C-022 position-encoded peak memory (2026-12-04)
+
+PHASE 1 (peakpos.py — fixed emitted DAG, order free; HiGHS):
+position binaries s_{i,l} with topological windows [lo,hi] (longest
+pred/succ chains), assignment rows, precedence p_j >= p_i+1, exact
+3-inequality liveness over partial sums (born/nd expressions, no aux
+vars, no big-M), per-position peak rows, min-peak objective or cap
+probes. GATES: pinned to the emitted order the ILP reproduces
+diag_parallel's serial peak BYTE-EXACT on all 12 battery+baseline
+DAGs (trial 20261204-144210). Min-peak over orders: OPTIMAL at
+n<=29 — emitted orders are within 0.3% of optimal everywhere solved
+(mp3/ccd/adc2, ours and gristmill); ccd-gristmill certified
+min > 0.99 x emit via a fast INFEASIBLE cap probe (0.5s). HiGHS
+free-order cliff: no incumbent in 120s at n>=31 (root LP degenerate,
+3M nonzeros). Readout: at bench scale ORDER is not the peak lever;
+the R3(a) overestimate (1.04-1.96x) is order-free-UB slack, NOT
+recoverable by reordering.
+
+PHASE 2 (jointpos.py — JOINT structure x position in the lattice
+ILP): item-level positions (per-VALUE-BIRTH items, not per cover
+choice — the per-choice encoding exploded quadratically: mp3 OOM).
+Cover trees atomic within their item's position; choice-dependent
+internal transient EXACT via tw = s_{i,t} * sum_u q_u tr_u
+linearization (3 rows, exact since coverage gives sum q_u <= 1).
+No-op single-atom cover ALIASING exact (consumers routed to the leaf
+value with the choice var ANDed into conditions). Sound windows
+(item-DAG min-depth lo, potential-successor revmin hi) + L cap = 2x
+the reference structure's present-item count (documented scoping
+restriction; the serial-optimal structure always feasible).
+Defects found by the falsifiability cycle (all fixed, all measured):
+bytes-times-8-per-label (2^64 coefficients -> false infeasible),
+cond-target K misderivation for mutually-exclusive positive terms,
+precedence rhs off-by-L (over-deactivation -> forward refs in the
+reordered program, caught by harness InvalidValueReference),
+presence==cond double-deactivation, byte scaling to MB for HiGHS
+numerics, unit-direct transient double count.
+GATES (hard self-check: emit in position order via emit_global
+unit_log + renumber; harness verify; flops/traffic/live deltas == 0;
+peak_eval == unit-granular direct peak of the emitted program):
+  mp3 sym: OPTIMAL 35s (L=10), wall == W_ref exactly, peak
+    eval==direct==model = 159,383,568 B (152.0MB), oracle 0.0.
+  ccd sym: OPTIMAL 82s (L=44), wall == W_ref exactly, peak
+    268,468,224 B (256.03MB) — equals the emitted-order peak (no
+    free win at equal wall; consistent with phase 1).
+  ccsd sym: build 11.3s (232k vars / 528k rows) but the SOLVE
+    exceeds the 14GB box (twice, measured) — resource boundary
+    recorded; remedies noted (row-lean variants, window tightening,
+    decomposition) not pursued.
+FINDING (the currency verdict at (16,64)): peak is resident-dominated
+(mp3 136/152MB, ccd 142/256MB) and the serial-optimal structure's
+peak is already at/near the joint optimum — the position layer buys
+nothing on the bench corpus, but peak is now a NATIVE currency
+(exact, position-encoded, emission-realizable, self-checked) for
+realistic sizes where intermediates dominate.

@@ -55,39 +55,23 @@ landed classes.
 
 ## Open
 
-- **C-022 position-encoded peak memory in the lattice ILP [seeded
-  2026-12-02, user design]** — SOLVER: HiGHS ILP ONLY (no CP-SAT;
-  CP-SAT remains in the branch only as the C-021 reference/monolith
-  and the sched_cpsat arrangement pricer used in C-019 validation).
-  Encode serial peak memory as a NATIVE currency via position
-  binaries s_{i,l} (op i executes at position l), recovering a
-  topological order of the emitted DAG. Encoding rules
-  (verified in design discussion; NO harmful big-M):
-  (a) assignment rows (each op exactly one position; each position
-      <=1 op) — assignment polytope, TU;
-  (b) precedence p_j >= p_i + 1 with p_i = sum_l l·s_{i,l}; for
-      CONDITIONAL ops deactivate with big-M = L (tight, ~115 —
-      harmless kind, NOT the 1e6 disjunction pathology);
-  (c) liveness is partial sums: p_c > t iff sum_{l>t} s_{c,l} = 1;
-      alive_{k,t} = AND(producer done by t, some consumer not done) —
-      AND/OR linearized EXACTLY (3-inequality trick), no big-M; even
-      choice-dependent consumers (joint version) linearize exactly
-      (binary×binary AND);
-  (d) peak rows: for each position t, sum_k bytes_k·alive_{k,t} +
-      resident <= cap (sound constraint) or peak variable >= each row
-      (min-peak objective; reported peak is a safe UPPER bound —
-      conservative direction is correct for memory).
-  USER DECISION (context): DAG-parallel (concurrent ops) is dropped
-  for now — execution is serial at the step level with each op at full
-  threads (tenferro), so serial time is a posted-price currency and
-  this peak encoding completes the three-currency lattice (FLOPs,
-  bytes, serial time all native). The small-op tail lever is FUSION
-  (mainline-owned), not overlap.
-  GATES: reproduce diag_parallel peak numbers on the emitted
-  candidates; compare exact peak vs the R3(a) conservative bound
-  (C-020) and vs post-pass liveness; then joint (structure+position)
-  version at mp3/ccd first, ccsd last; self-check hard gate
-  (model == emitted accounting) throughout.
+- **C-022 position-encoded peak memory in the lattice ILP [DONE
+  2026-12-04 — gates passed at mp3/ccd; ccsd solve over the 14GB
+  resource boundary]** — full record in NOTES.md. Phase 1
+  (peakpos.py): position-encoded exact serial peak over fixed DAGs;
+  pinned reproduction of diag_parallel byte-exact on all 12 DAGs;
+  emitted orders within 0.3% of min-peak where solvable (OPTIMAL at
+  n<=29); ccd-gristmill certified within 1% via infeasible cap probe;
+  HiGHS free-order cliff at n~30+. Phase 2 (jointpos.py): JOINT
+  structure x position ILP — item-level positions, exact transient
+  linearization, exact no-op alias routing, sound windows + L-cap.
+  mp3/ccd OPTIMAL with wall == W_ref exactly and the hard self-check
+  byte-exact (oracle green; peak_eval == direct peak). ccsd: build
+  11.3s / 232k vars, solve exceeds 14GB (measured twice).
+  VERDICT: at (16,64) peak is resident-dominated and the serial
+  structure's peak is already the joint optimum — no free win on the
+  bench corpus; the currency is now native and emission-realizable
+  for sizes where intermediates dominate.
 
 - **C-023 unified biclique additive layer [seeded 2026-12-02, user
   design; SUPERSEDES the family machinery]** — SOLVER: HiGHS ILP ONLY
