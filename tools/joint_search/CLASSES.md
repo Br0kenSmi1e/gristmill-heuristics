@@ -55,6 +55,67 @@ landed classes.
 
 ## Open
 
+- **C-022 position-encoded peak memory in the lattice ILP [seeded
+  2026-12-02, user design]** — encode serial peak memory as a NATIVE
+  currency via position binaries s_{i,l} (op i executes at position l),
+  recovering a topological order of the emitted DAG. Encoding rules
+  (verified in design discussion; NO harmful big-M):
+  (a) assignment rows (each op exactly one position; each position
+      <=1 op) — assignment polytope, TU;
+  (b) precedence p_j >= p_i + 1 with p_i = sum_l l·s_{i,l}; for
+      CONDITIONAL ops deactivate with big-M = L (tight, ~115 —
+      harmless kind, NOT the 1e6 disjunction pathology);
+  (c) liveness is partial sums: p_c > t iff sum_{l>t} s_{c,l} = 1;
+      alive_{k,t} = AND(producer done by t, some consumer not done) —
+      AND/OR linearized EXACTLY (3-inequality trick), no big-M; even
+      choice-dependent consumers (joint version) linearize exactly
+      (binary×binary AND);
+  (d) peak rows: for each position t, sum_k bytes_k·alive_{k,t} +
+      resident <= cap (sound constraint) or peak variable >= each row
+      (min-peak objective; reported peak is a safe UPPER bound —
+      conservative direction is correct for memory).
+  USER DECISION (context): DAG-parallel (concurrent ops) is dropped
+  for now — execution is serial at the step level with each op at full
+  threads (tenferro), so serial time is a posted-price currency and
+  this peak encoding completes the three-currency lattice (FLOPs,
+  bytes, serial time all native). The small-op tail lever is FUSION
+  (mainline-owned), not overlap.
+  GATES: reproduce diag_parallel peak numbers on the emitted
+  candidates; compare exact peak vs the R3(a) conservative bound
+  (C-020) and vs post-pass liveness; then joint (structure+position)
+  version at mp3/ccd first, ccsd last; self-check hard gate
+  (model == emitted accounting) throughout.
+
+- **C-023 unified biclique additive layer [seeded 2026-12-02, user
+  design; SUPERSEDES the family machinery]** — replace the current
+  sum-family machinery (sum_group_candidates + h/r/s/w + comb_cost,
+  the branch's buggiest layer: B-002/004/006/009/011) with the
+  biclique mask encoding. Claim verified in design discussion: ALL
+  sharing bicliques (|left|>=2 OR |right|>=2) subsume the old cofactor
+  families — star (|left|=1) = C-004; rectangle (both>=2) = the new
+  class (measured ccsd-only, 5-6). One uniform object: activation bit
+  + per-side mask bits (rank-one hereditary — soundness free),
+  support-containment between layers, activation threshold >=2,
+  per-term factor-disjointness, prices linear in mask bits, emission =
+  two side-sum ops + one combine.
+  Generation (per MECHANISM block in C-021): unconditional — GraphKey
+  hash-grouped bipartitions (reference: gristmill-rewrites
+  src/biclique/, graph.rs/search.rs/mod.rs), BK search only WITHIN
+  groups, NEVER raw-graph (F-005); layer-2 over the FULL induced
+  rest-graph (rests + untouched terms, else C-005/C-006 cross-family
+  sharing is lost).
+  KNOWN BUG TO FIX FIRST: the C-021 phase-2 splice bug — emit_global's
+  C-016 orbit-permute args double-remapped at the inserted-block
+  boundary. Fix per the session's own recommendation: INLINE per-pod
+  emission (emit biclique ops at build time inside emit_global's pod
+  loop), NOT splice-after. Deterministic repro: workers=1 + seed.
+  GATES: pricing parity is THE gate — battery must reproduce the
+  current scoreboard with the hard self-check (model == emitted
+  price/bytes/peak) all-green; then the validation metric: do ccsd's
+  rectangles ACTIVATE in the optimum, and what do they buy?
+  Term-orbit preprocessing (C-007/C-018) and the sharing lattice (G1)
+  stay unchanged; term-orbit signs fold into biclique edge weights.
+
 - **C-021 monolithic CP-SAT joint model: tractability test
   [PHASE 1 COMPLETE — gates passed; PHASE 2 in progress with a
   residual splice bug]** — seeded 2026-12-02. The full joint problem
