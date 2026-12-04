@@ -94,6 +94,18 @@ landed classes.
   activations — the new class buys ~0.3% in cost space on ccsd, zero
   elsewhere (none exist). Wall-model: ccsd 0.9198 (was 0.9332).
   The family layer survives behind JS_ADDITIVE=family.
+  CRITIC PASS (2026-12-04 milestone): (i) the sum_K u <= 1
+  per-biclique class restriction IS exercised in the family-mode
+  optimum (ccsd has 1 split-class co-activation) yet parity held —
+  the biclique space routes around it; latent gap noted, impact
+  zero measured. (ii) 1-member families are inexpressible
+  (activation threshold >= 2 edges) — they coincide with plain
+  2-block covers, zero impact measured. (iii) jointpos.py's position
+  layer knows the FAMILY layer only (build_global directly) —
+  self-consistent, but the C-022 x C-023 composition (position layer
+  over biclique items) is NOT built. (iv) HiGHS picks among
+  equal-wall optima non-deterministically across builds; the battery
+  gates on self-checks + oracle, not exact ratios.
 
 - **C-021 monolithic CP-SAT joint model: tractability test
   [PHASE 1 COMPLETE — gates passed; PHASE 2 in progress with a
