@@ -173,13 +173,13 @@ class EGraph:
                 bb if bb <= rates.l3_bytes else 0.0,
                 _bytes_of(out, dom, ext))
 
-    def unary_price(self, ls, out, dom):
+    def unary_price(self, ls, out, dom, sgn=1):
         """Single-input einsum (permute/reduce); mirrors einsum_wall's
         single-input branch. Returns the price tuple; a no-op alias
-        (identical orders) prices zero and emits nothing."""
+        (identical orders AND sign +1) prices zero and emits nothing."""
         ext, rates = self.ext, self.rates
         flop = proto.step_cost([list(ls)], out, dom, ext)
-        if list(ls) == list(out):
+        if list(ls) == list(out) and sgn == 1:
             return 0, 0.0, 0.0, 0.0, 0.0, 0.0
         bb = _bytes_of(ls, dom, ext) + _bytes_of(out, dom, ext)
         if len(out) >= 5:
@@ -288,6 +288,25 @@ def term_recipes(eg, t, term):
                      "flop": f, "wall": w,
                      "bytes": bb, "ttime": tt, "inl3": il3, "live": lv,
                      "dom": dom})
+    # alias e-node: the WHOLE term body as one shared class (proto's
+    # single-block cover — ccsd_lambda's optimum uses it). The term
+    # value = the class value read through the renaming (no-op when
+    # the canonical order is already the output order).
+    fsig, fren, fsgn = proto.canon_full(facs, dom, outpos)
+    fcid = eg.intern(fsig)
+    if not eg.classes[fcid]["leaf"]:
+        fren_inv = {v: kk for kk, v in fren.items()}
+        _b, fcfree, _d = proto.canon_record(fsig)
+        in_order = [fren_inv[c] for c in sorted(fcfree)]
+        f, w, bb, tt, il3, lv = eg.unary_price(in_order,
+                                               list(range(r)), dom,
+                                               sgn=fsgn)
+        recs.append({"cls": None, "term": t, "alias": True,
+                     "ca": ("cls", fcid, fren, fsgn), "cb": None,
+                     "sgn": fsgn, "la": in_order, "lb": None,
+                     "out": list(range(r)),
+                     "flop": f, "wall": w, "bytes": bb, "ttime": tt,
+                     "inl3": il3, "live": lv, "dom": dom})
     return recs
 
 
@@ -1111,8 +1130,12 @@ def emit_program(builder, sol):
         """Emit one binary/unary e-node; returns (ref, out labels)."""
         dom = rp["dom"]
         if rp["cb"] is None:
-            ref = {"Tensor": rp["ca"][1]}
-            if list(rp["la"]) != list(rp["out"]):
+            ca = rp["ca"]
+            if ca[0] == "leaf":
+                ref = {"Tensor": ca[1]}
+            else:
+                ref = sig_ref[ca[1]][0]
+            if list(rp["la"]) != list(rp["out"]) or rp["sgn"] != 1:
                 labs = sorted(set(rp["la"]) | set(rp["out"]))
                 vid = len(values)
                 values.append({"Einsum": {
@@ -1590,14 +1613,23 @@ def g1_check(problem, ext, verbose=True):
                 xs[b.y_cls[rid]] = 1.0
 
         if isinstance(tree, int):
-            # single-atom cover: no-op alias or the owner's unary
-            # recipe
+            # single-atom cover: raw-factor no-op/unary (cover empty)
+            # or a full-term block -> the alias e-node
             if owner_cid is not None:
                 recs = eg.classes[owner_cid]["recipes"]
                 if recs:
                     xs[b.y_cls[recs[0]]] = 1.0
             elif term_t is not None:
-                xs[b.y_term[b._trecs[term_t][0]]] = 1.0
+                if cover:
+                    rid = next((rid for rid in b._trecs[term_t]
+                                if b.term_recs[rid].get("alias")),
+                               None)
+                    if rid is None:
+                        missing.append(("alias", term_t))
+                    else:
+                        xs[b.y_term[rid]] = 1.0
+                else:
+                    xs[b.y_term[b._trecs[term_t][0]]] = 1.0
             return
         walk(tree)
 

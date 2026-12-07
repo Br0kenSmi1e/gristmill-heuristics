@@ -1095,3 +1095,24 @@ build_universe + additive layer by egraph.py is the recorded
 follow-up, deferred until the C-023 session releases proto.py (the
 held-out lambda regression, -3.5pt vs C-023, should be understood
 before the flip — likely a space-shape difference worth one bisect).
+
+## C-024 follow-up: the alias class (G1-on-heldout catches a space gap)
+
+Running the G1 containment check on held-out ccsd_lambda (measurement,
+not tuning) FAILED: proto's lambda optimum covers reps 47/49 with a
+single full-term shared block — the whole term body interned as one
+class, formed for another consumer — and the e-graph had no e-node for
+"term value = class value read through a renaming". Added per-rep
+ALIAS recipes (unary e-nodes onto the full-term canonical class;
+no-op when orders match). Post-fix: lambda mapped == proto == emitted
+EXACTLY (18,416,025,600 flops), and the e-graph's own optimum beats
+proto's slightly (18,415,534,336, oracle-green, deltas 0). One real
+emission bug on the same path: a no-op alias with orbit sign -1
+dropped the scaling step — truthmill::verify caught it; fixed
+(sign != 1 forces the step, priced). Re-battery
+(trials/20261207-162854): all green, train ratios unchanged, held-out
+lambda 0.9288 (parity with C-023 — the earlier 0.9641 regression WAS
+the missing class), eom 0.9362, ccsd_t 0.4100.
+LESSON for the loop (recorded): completeness checks (G1-style
+structure mapping) should run on held-out problems as measurement —
+the alias class is invisible on the train set.

@@ -94,7 +94,19 @@ landed classes.
   fixed before landing): layer-2 pricing used domain IDS not extents
   (5.4G flop self-check residual on ccsd); empty-orbit-signature
   class () skipped in the G1 mapping (falsy-tuple bug); row
-  materialization before var-finalization.
+  materialization before var-finalization. THE STRUCTURAL FINDING:
+  running G1 on held-out ccsd_lambda exposed a real SPACE GAP —
+  proto's lambda optimum covers two reps with a single full-term
+  shared block (the whole term body interned as one class, formed
+  elsewhere); the e-graph lacked the corresponding ALIAS e-node
+  (term value = class value read through the renaming). Added
+  (per-rep alias recipes) — lambda mapped == proto == emitted exactly
+  (18,416,025,600), and the e-graph optimum then BEATS proto slightly
+  (18,415,534,336). Second emission bug on the same path: a no-op
+  alias with orbit sign -1 dropped the scaling step (caught by
+  truthmill::verify; fixed: sign != 1 forces the step). Lesson
+  (recorded for the loop): G1 containment checks should run on
+  held-out problems too — the alias class is invisible on train.
   VERDICT: the unified design is implementable end-to-end and beats
   the piecewise lattice everywhere it differs on train. Known POC
   restrictions (recorded in the module docstring): rank_one_decompose
