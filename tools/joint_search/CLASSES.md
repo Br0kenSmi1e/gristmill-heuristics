@@ -55,36 +55,54 @@ landed classes.
 
 ## Open
 
-- **C-025 peak integration: propose→probe→cut loop [ACTIVE DIRECTION
-  — seeded 2026-12-04, user decision]** — add memory scheduling to the
-  e-graph pipeline via decomposition, NOT the naive joint (measured:
-  joint structure×position OOM'd at ccsd, 232k vars — conditional-
-  inventory tax + loose windows). The loop (both halves already exist
-  and are verified):
-  1. EXTRACT (egraph.py ILP, HiGHS) proposes structure; optional
-     R3(a) conservative order-free peak bound as a cheap pre-filter
-     row (C-020; measured 1.05-1.63× overestimate — pre-filter only).
-  2. PROBE with peakpos.py on the EXTRACTED DAG: position binaries
-     over the CHOSEN ops only. NOTE (user): L is DERIVED per
-     candidate from the DAG (mp3 8, ccd 24, ccsd 83, adc2 27) — never
-     a constant, never the naive joint's 2× padding cap. Windows tight
-     because structure is fixed. Feasibility probes are the
-     measured-fast mode (ccd 0.5s); warm-start with emitted order
-     (measured within 0.3% of optimal).
-  3. CUT on infeasible probe: targeted cuts from the probe witness
-     (the set of nodes simultaneously live at the violation: "not all
-     of these co-materialized") — converges faster than whole-
-     structure no-goods. Re-solve, repeat until a structure passes.
-     Plateau-safe: feasibility loop, stop at FIRST fit.
-  4. EMIT in the probe's position order; hard self-check: model peak
-     == direct peak of emitted program (byte-exact, C-022 gates).
-  GATES: (a) reproduce C-022 byte-exactness on the battery DAGs;
-  (b) ccsd-scale loop completes — this is the UNTESTED cell (joint
-  OOM'd; position-only cap probe at ccsd scale was never run —
-  record the probe time either way); (c) no battery regression.
-  Certificates via decreasing-cap probe loop if needed.
-  OUT OF SCOPE: Rust, monolith/CP-SAT, proto.py replacement (deferred
-  until C-023 session releases proto.py).
+- **C-025 peak integration: propose→probe→cut loop [GATES PASSED
+  2026-12-07 — peakloop.py]** — memory scheduling via decomposition
+  (egraph.py extract → peakpos.py probe → targeted cut), NOT the naive
+  joint (which OOM'd at ccsd, C-022). L derived per candidate from the
+  extracted DAG (L = n: mp3 8, ccd 23, ccsd 71, adc2 23 — e-graph DAGs
+  are leaner than the C-023 path's 8/24/83/27). egraph.emit_program
+  gained a unit_log (per-value presence tags) for witness cuts.
+  GATE (a) byte-exact reproduction on battery DAGs: pinned probe ==
+  direct serial peak on all 8 (the C-022 gate), reorder round-trips
+  oracle-green with exact flop preservation.
+  GATE (b) the ccsd-scale cell measured (was untested): position-only
+  cap probes at n=71 — cap=emit feasible in 3.3s (9.6k vars);
+  neighborhood (±20) infeasible in 1.1-1.4s (the emitted order is
+  locally optimal — no order within ±20 positions beats 0.97×);
+  full-window just below the boundary: >300s inconclusive (the C-022
+  free-order cliff for near-boundary probes). The loop itself
+  (cap 0.90×): 3 cut iterations then the plateau detector stops it —
+  the wall-optimal structure FAMILY is an equal-peak plateau (the
+  C-019 lesson recurring in peak space), and the peak is
+  FINAL-LINCOMB FAN-IN BOUND (measured: 344.0MB = resident 136MB +
+  208MB of co-live final-lincomb contributions — 13 orbit permutes +
+  9 biclique combines + 3 rep evals × 8MB). No cut can fix fan-in;
+  the loop thereby NAMES the missing class: C-008 staged reductions
+  (its measured value below). The diagnosed remedy as a probe-side
+  post-pass (staged finals + just-in-time postorder schedule): ccsd
+  344.0 → 186.1MB (1.85×), flop delta == 0 (flop-neutral), oracle
+  green, probe-certified fit at the cap (96.6s at n=95 — the
+  ccsd-scale probe time, recorded).
+  Small-scale loop behavior (full-window probes are exact there):
+  mp3 0.95× fits via probe ORDER alone (160.5 → 152.0MB, the emitted
+  order is not locally optimal on the e-graph mp3 DAG); adc2
+  0.90/0.95/0.98×: cut exhaustion in 2-4 iterations (no structure
+  fits — the space's floor IS the wall-optimal structure's peak);
+  ccd 0.95×: 11 iterations to exhaustion. Cut-defect fixes from the
+  falsifiability cycle: presence aggregates by summation with
+  multiplicity (dict-collapse undercounted shared vars — the cut
+  didn't bite); trec presence must be the rep's whole recipe set
+  (recipe-switch evasion kept the same value live).
+  GATE (c): run_battery all-green (trials/20261207-180301); egraph
+  battery all-green (trials/20261207-180343).
+  VERDICT: the decomposition loop is the right architecture (both
+  halves verified; composition works; probes are fast in
+  neighborhood/feasibility modes at ccsd scale — the naive joint's
+  OOM is fully circumvented). At (16,64) the space's peak floor is
+  reached by the wall-optimal structure on adc2/ccd; on ccsd the
+  floor needs C-008. R3(a) pre-filter note: the min-over-structures
+  R3(a) UB on ccsd is 410MB > the actual best peak 344MB — too
+  conservative to use at tight caps (measured; kept optional, off).
 
 - **C-024 unified e-graph proof-of-concept [GATES PASSED 2026-12-07 —
   design proven end-to-end; replacement of proto.py's build_universe +
@@ -525,7 +543,14 @@ landed classes.
   FLOP ratio demoted to an Axis-1-style constraint row) is a USER
   decision — flag it, don't assume it.
 - **C-008 sums of sums** (sum nodes whose summands include sum nodes).
-  Suspected small; unmeasured.
+  MEASURED VALUE (2026-12-07, by the C-025 loop's diagnosis): the class
+  is FLOP-neutral but is THE peak lever on ccsd-scale problems — the
+  e-graph ccsd peak is final-lincomb fan-in bound (208MB of co-live
+  8MB contributions over resident 136MB), and a staged (chained) final
+  reduction + just-in-time order cuts it 344.0 → 186.1MB (1.85×),
+  flop-exact, oracle-green (post-pass demonstration in peakloop.py;
+  the in-ILP version — sum e-nodes with binary recipes — is the open
+  follow-up).
 - **C-009 unsummed-precursor sharing** (form A·B once, use both
   c-summed and c-kept). Measured on adc2's chosen solution: ZERO
   instances (no chosen block recurs with a different keep set).

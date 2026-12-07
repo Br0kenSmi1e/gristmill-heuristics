@@ -1132,3 +1132,44 @@ G3 final (ccsd): flop-objective 0.92697 (1 true 2x3 rectangle + 4
 multi-left + 4 layer-2 combines); wall-objective 0.93083 flops /
 0.9109 wall-ratio. Ablations: depth-1 0.93201 (== C-023 layer-1
 parity), stars-only 1.0128.
+
+## C-025 peak integration: propose→probe→cut loop — GATES PASSED (2026-12-07)
+
+peakloop.py (new parallel module; egraph.py gained only the additive
+unit_log). The decomposition architecture works: extraction proposes,
+peakpos probes (L derived per DAG: mp3 8 / ccd 23 / ccsd 71 / adc2 23),
+targeted co-live witness cuts, re-emit in probe order (JSON reorder +
+ref remap, byte-exact self-check model == direct).
+
+Gate (a): pinned probe == direct serial peak byte-exact on all 8
+battery DAGs; reorder round-trips oracle-green, flops exactly
+preserved. Cap=emit feasibility probes: 0.0-3.1s (ccsd-nosym n=77
+times out at 120s — recorded).
+
+Gate (b) — the untested ccsd cell, measured: cap probes at n=71 are
+FAST in the modes the loop uses (3.3s feasible at cap=emit; 1.1-1.4s
+infeasible within ±20 of the emitted order — the emitted order is
+locally optimal; >300s inconclusive full-window just below the
+boundary). Loop at cap 0.90×: 3 cut iterations, then plateau
+(equal-peak equal-wall family — the C-019 plateau lesson in peak
+space). Mechanism diagnosed (the loop's stated purpose): ccsd peak is
+FINAL-LINCOMB FAN-IN BOUND — 344.0MB = resident 136 + 208MB of co-live
+contributions (13 orbit permutes + 9 combines + 3 rep evals × 8MB).
+That names C-008 (sums of sums) as the peak lever, with a measured
+value: staged finals + JIT postorder order → 186.1MB (1.85×),
+flop-neutral (delta == 0), oracle green, probe-certified fit at the
+0.90× cap (96.6s probe at n=95).
+
+Small-scale loop: mp3 0.95× fits via probe order alone (160.5→152.0MB);
+adc2 0.90-0.98× → cut exhaustion in 2-4 iterations (space floor = the
+wall-optimal structure's peak); ccd 0.95× → 11 iterations to
+exhaustion. Cut defects found by the falsifiability cycle (fixed,
+measured): presence aggregation must sum with multiplicity; trec
+presence must span the rep's whole recipe set (recipe-switch evasion).
+
+R3(a) pre-filter measured and parked: min-over-structures UB on ccsd
+is 410MB > best actual peak 344MB — too conservative at tight caps
+(entry predicted: pre-filter only).
+
+Gate (c): both batteries all-green (trials/20261207-180301,
+trials/20261207-180343).
