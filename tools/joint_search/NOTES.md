@@ -1116,3 +1116,19 @@ the missing class), eom 0.9362, ccsd_t 0.4100.
 LESSON for the loop (recorded): completeness checks (G1-style
 structure mapping) should run on held-out problems as measurement —
 the alias class is invisible on the train set.
+
+## C-024 depth-3 recursion (2026-12-07, same session)
+
+The recursion generalizes cleanly: B3s = bicliques of layer-2 side
+sums (items = half-node classes, roles ("f", L2-frame position) /
+("c", dom), one more domain-resolution indirection — the first
+implementation indexed the L1 frame directly, IndexError; fixed by
+resolving roles through the frame chain). Candidates exist after the
+rank-one filter (mp3 96, ccsd 29, ccd/adc2 0) but ZERO activate under
+either objective on any train problem — the recursion's measured
+value saturates at depth 2 on this corpus. Battery at depth-3 default
+(trials/20261207-164243): all green, ratios bit-identical to depth 2.
+G3 final (ccsd): flop-objective 0.92697 (1 true 2x3 rectangle + 4
+multi-left + 4 layer-2 combines); wall-objective 0.93083 flops /
+0.9109 wall-ratio. Ablations: depth-1 0.93201 (== C-023 layer-1
+parity), stars-only 1.0128.

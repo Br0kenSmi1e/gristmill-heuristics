@@ -324,6 +324,30 @@ def _frame_index(roles_sorted, role, occ):
     raise RuntimeError("frame index not found")
 
 
+def _side_items(nodes, sigs, roles, frame, weight_of):
+    """Splittable-node items of one biclique side: per node, the
+    canonical record + the fp map (node canonical free position ->
+    parent frame position) + the node's side coefficient."""
+    items = []
+    for nd in nodes:
+        sig = sigs[nd]
+        body, cfree, cdom = proto.canon_record(sig)
+        if len(body) < 2:
+            continue
+        roles_c = roles[nd]
+        occ = {}
+        fp = []
+        for pos in range(len(cfree)):
+            role = roles_c[pos]
+            kk = occ.get(role, 0)
+            occ[role] = kk + 1
+            fp.append(_frame_index(frame, role, kk))
+        items.append({"node": nd, "sig": sig, "body": body,
+                      "cfree": cfree, "cdom": cdom,
+                      "fp": fp, "w": weight_of(nd)})
+    return items
+
+
 def build_layer2(eg, b, side):
     """Layer-2 bicliques over one side of a layer-1 biclique b.
 
@@ -344,23 +368,18 @@ def build_layer2(eg, b, side):
         frame = b["key"][1]
         weight_of = lambda nd: b["beta"][nd]  # noqa: E731
 
-    items = []
-    for nd in nodes:
-        sig = sigs[nd]
-        body, cfree, cdom = proto.canon_record(sig)
-        if len(body) < 2:
-            continue
-        roles_c = roles[nd]
-        occ = {}
-        fp = []
-        for pos in range(len(cfree)):
-            role = roles_c[pos]
-            kk = occ.get(role, 0)
-            occ[role] = kk + 1
-            fp.append(_frame_index(frame, role, kk))
-        items.append({"node": nd, "sig": sig, "body": body,
-                      "cfree": cfree, "cdom": cdom,
-                      "fp": fp, "w": weight_of(nd)})
+    items = _side_items(nodes, sigs, roles, frame, weight_of)
+    out = _bicliques_over_items(eg, items)
+    for d in out:
+        d["side"] = side
+    return out
+
+
+def _bicliques_over_items(eg, items):
+    """The recursive step: GraphKey-grouped bipartition graphs over
+    one side-expression's items -> maximal bicliques BK-within-groups
+    -> rank-one filter. Returns descriptors (without parent info).
+    Node halves intern as e-classes (fingerprint dedup)."""
     if len(items) < 2:
         return []
 
@@ -459,7 +478,7 @@ def build_layer2(eg, b, side):
             if dec is None:
                 continue
             al, bratios = dec
-            out.append({"key": key, "side": side,
+            out.append({"key": key,
                         "left": bl, "right": br, "graph": g,
                         "alpha": al, "beta": bratios,
                         "edges": [(ai, bi, nd)
@@ -611,9 +630,40 @@ class Builder:
             for bi, b in enumerate(self.bics):
                 for side in ("L", "R"):
                     for b2 in build_layer2(self.eg, b, side):
+                        g = b2["graph"]
+                        b2["sigsA"] = {ai: k[0]
+                                       for k, ai in g["left"].items()}
+                        b2["sigsB"] = {bj: k[0]
+                                       for k, bj in g["right"].items()}
                         b2["bic"] = bi
                         b2["b2i"] = len(self.b2s)
                         self.b2s.append(b2)
+            self.eg.drain()
+
+        # ---- layer-3 recursion: bicliques of layer-2 side sums
+        self.b3s = []
+        if self.depth >= 3:
+            for b2 in self.b2s:
+                g = b2["graph"]
+                for side in ("L", "R"):
+                    sigs = b2["sigsA"] if side == "L" else b2["sigsB"]
+                    nodes = b2["left"] if side == "L" else b2["right"]
+                    roles = {nd: g["node_roles"][(side, nd)]
+                             for nd in nodes}
+                    frame = b2["key"][0] if side == "L" else b2["key"][1]
+                    wmap = b2["alpha"] if side == "L" else b2["beta"]
+                    items = _side_items(nodes, sigs, roles, frame,
+                                        lambda nd: wmap[nd])
+                    for d in _bicliques_over_items(self.eg, items):
+                        d["side"] = side
+                        d["parent"] = b2["b2i"]
+                        d["b3i"] = len(self.b3s)
+                        gg = d["graph"]
+                        d["sigsA"] = {ai: k[0]
+                                      for k, ai in gg["left"].items()}
+                        d["sigsB"] = {bj: k[0]
+                                      for k, bj in gg["right"].items()}
+                        self.b3s.append(d)
             self.eg.drain()
 
         self._build_vars_rows()
@@ -634,6 +684,9 @@ class Builder:
         b2_by_side = defaultdict(list)
         for b2 in self.b2s:
             b2_by_side[(b2["bic"], b2["side"])].append(b2["b2i"])
+        b3_by_side = defaultdict(list)
+        for b3 in self.b3s:
+            b3_by_side[(b3["parent"], b3["side"])].append(b3["b3i"])
 
         # x per non-leaf class, y per class e-node
         for cid, rec in enumerate(eg.classes):
@@ -761,6 +814,7 @@ class Builder:
             fdom = self._frame_doms(b, side)
             pframe = b["key"][0] if side == "L" else b["key"][1]
             pos_dom = [fdom[rl] for rl in pframe]
+            b2["_pos_dom"] = pos_dom
 
             def rd(role):
                 # role ("f", fp): domain of parent frame position fp;
@@ -801,9 +855,6 @@ class Builder:
                     cb=cbq, ct=self._t(cbq, rk2),
                     cbi=cbq if cbq <= rates.l3_bytes else 0.0,
                     live=p2 * 8.0)
-            g2 = b2["graph"]
-            b2["sigsA"] = {ai: k[0] for k, ai in g2["left"].items()}
-            b2["sigsB"] = {bj: k[0] for k, bj in g2["right"].items()}
             b2["ml"] = {}
             for ai in b2["left"]:
                 cbm = pL2 * 8.0
@@ -824,6 +875,84 @@ class Builder:
                     ("e2", b2i, ai, bj, nd), c=-uS, cf=-float(pS),
                     cb=-pS * 8.0, ct=-self._t(pS * 8.0, rankS),
                     cbi=(-pS * 8.0) if pS * 8.0 <= rates.l3_bytes else 0.0)
+
+        # ---- layer-3 vars (bicliques of layer-2 side sums)
+        for b3 in self.b3s:
+            b3i = b3["b3i"]
+            b2 = self.b2s[b3["parent"]]
+            pside = b3["side"]
+            pS3 = b2["_pL"] if pside == "L" else b2["_pR"]
+            uS3 = b2["_uL"] if pside == "L" else b2["_uR"]
+            rankS3 = len(b2["key"][0] if pside == "L"
+                         else b2["key"][1])
+            rolesL3, rolesR3, pairing3 = b3["key"]
+            pos_dom2 = b2["_pos_dom"]
+            frame2p = b2["key"][0] if pside == "L" else b2["key"][1]
+
+            def rd3(role, _pd=pos_dom2, _f2=frame2p):
+                # ("f", i): position i in the parent b2 side's frame;
+                # resolve that frame role through the L1 domains
+                if role[0] == "f":
+                    r2 = _f2[role[1]]
+                    return _pd[r2[1]] if r2[0] == "f" else r2[1]
+                # ("c", dom): node-internal contracted
+                return role[1]
+            pL3 = pR3 = pc3 = 1
+            for role in rolesL3:
+                pL3 *= ext[rd3(role)]
+                if role[0] == "c":
+                    pc3 *= ext[rd3(role)]
+            for role in rolesR3:
+                pR3 *= ext[rd3(role)]
+            has3 = 1 if any(role[0] == "c" for role in rolesL3) else 0
+            comb_flop3 = (1 + has3) * pc3 * pS3
+            pcomb3 = pc3 * pS3
+            comb_wall3 = 2.0 * pcomb3 / rates.r_gemm if has3 else \
+                3.0 * pcomb3 * 8.0 / rates.bw_mul
+            uL3 = wallmodel.wall_add_unit(pL3, len(rolesL3), rates)
+            uR3 = wallmodel.wall_add_unit(pR3, len(rolesR3), rates)
+            b3["_pL"], b3["_pR"] = pL3, pR3
+            b3["_uL"], b3["_uR"] = uL3, uR3
+            b3["_comb_flop"] = comb_flop3
+            b3["_pS"] = pS3
+            cbv3 = -(pL3 + pR3) * 8.0 + (pL3 + pR3 + pS3) * 8.0 \
+                + pS3 * 8.0
+            b3["va"] = self.var(
+                ("va3", b3i),
+                c=comb_wall3 - uL3 - uR3 + uS3,
+                cf=float(comb_flop3 - pL3 - pR3 + pS3),
+                cb=cbv3, ct=self._t(cbv3, rankS3),
+                cbi=cbv3 if cbv3 <= rates.l3_bytes else 0.0,
+                live=pS3 * 8.0)
+            for s3, p3, u3, rk3 in (("L", pL3, uL3, len(rolesL3)),
+                                     ("R", pR3, uR3, len(rolesR3))):
+                cbq = 2 * p3 * 8.0
+                b3["q" + s3] = self.var(
+                    ("q3", b3i, s3), c=u3, cf=0.0,
+                    cb=cbq, ct=self._t(cbq, rk3),
+                    cbi=cbq if cbq <= rates.l3_bytes else 0.0,
+                    live=p3 * 8.0)
+            b3["ml"] = {}
+            for ai in b3["left"]:
+                cbm = pL3 * 8.0
+                b3["ml"][ai] = self.var(
+                    ("ml3", b3i, ai), c=uL3, cf=float(pL3),
+                    cb=cbm, ct=self._t(cbm, len(rolesL3)),
+                    cbi=cbm if cbm <= rates.l3_bytes else 0.0)
+            b3["mr"] = {}
+            for bj in b3["right"]:
+                cbm = pR3 * 8.0
+                b3["mr"][bj] = self.var(
+                    ("mr3", b3i, bj), c=uR3, cf=float(pR3),
+                    cb=cbm, ct=self._t(cbm, len(rolesR3)),
+                    cbi=cbm if cbm <= rates.l3_bytes else 0.0)
+            b3["e"] = {}
+            for (ai, bj, nd) in b3["edges"]:
+                b3["e"][(ai, bj, nd)] = self.var(
+                    ("e3", b3i, ai, bj, nd), c=-uS3, cf=-float(pS3),
+                    cb=-pS3 * 8.0, ct=-self._t(pS3 * 8.0, rankS3),
+                    cbi=(-pS3 * 8.0) if pS3 * 8.0 <= rates.l3_bytes
+                    else 0.0)
 
         # ---- layer-1 biclique rows
         for bi, b in enumerate(self.bics):
@@ -930,21 +1059,52 @@ class Builder:
             for s2, qv, mvars in (
                     ("L", b2["qL"], [b2["ml"][ai] for ai in b2["left"]]),
                     ("R", b2["qR"], [b2["mr"][bj] for bj in b2["right"]])):
-                Nside = len(mvars)
-                self.row([(qv, 2.0)] + [(mv, -1.0) for mv in mvars],
-                         -np.inf, 0.0)
-                self.row([(qv, -float(Nside - 1))]
-                         + [(mv, 1.0) for mv in mvars], -np.inf, 1.0)
+                b3is = b3_by_side.get((b2i, s2), [])
+                if not b3is:
+                    Nside = len(mvars)
+                    self.row([(qv, 2.0)] + [(mv, -1.0) for mv in mvars],
+                             -np.inf, 0.0)
+                    self.row([(qv, -float(Nside - 1))]
+                             + [(mv, 1.0) for mv in mvars], -np.inf, 1.0)
+                else:
+                    routed_eis = []
+                    for b3i in b3is:
+                        routed_eis += list(self.b3s[b3i]["e"].values())
+                    va3s = [self.b3s[b3i]["va"] for b3i in b3is]
+                    Nmax = len(mvars) + len(b3is)
+                    self.row([(qv, 2.0)] + [(mv, -1.0) for mv in mvars]
+                             + [(ei, 1.0) for ei in routed_eis]
+                             + [(v, -1.0) for v in va3s], -np.inf, 0.0)
+                    self.row([(qv, -float(Nmax - 1))]
+                             + [(mv, 1.0) for mv in mvars]
+                             + [(ei, -1.0) for ei in routed_eis]
+                             + [(v, 1.0) for v in va3s], -np.inf, 1.0)
+            # formation linkage: masked halves must be formed — unless
+            # routed into a layer-3 combine (x >= m2 - sum e3)
             for ai in b2["left"]:
                 cid = eg.cid_of[b2["sigsA"][ai]]
                 if cid in self.x_cls:
+                    routed = []
+                    for b3i in b3_by_side.get((b2i, "L"), []):
+                        routed += [ei for (a2, b2_, nd), ei in
+                                   self.b3s[b3i]["e"].items()
+                                   if nd == ai]
                     self.row([(b2["ml"][ai], 1.0),
-                              (self.x_cls[cid], -1.0)], -np.inf, 0.0)
+                              (self.x_cls[cid], -1.0)]
+                             + [(ei, -1.0) for ei in routed],
+                             -np.inf, 0.0)
             for bj in b2["right"]:
                 cid = eg.cid_of[b2["sigsB"][bj]]
                 if cid in self.x_cls:
+                    routed = []
+                    for b3i in b3_by_side.get((b2i, "R"), []):
+                        routed += [ei for (a2, b2_, nd), ei in
+                                   self.b3s[b3i]["e"].items()
+                                   if nd == bj]
                     self.row([(b2["mr"][bj], 1.0),
-                              (self.x_cls[cid], -1.0)], -np.inf, 0.0)
+                              (self.x_cls[cid], -1.0)]
+                             + [(ei, -1.0) for ei in routed],
+                             -np.inf, 0.0)
 
         # per-node routing disjointness (within and across B2s of one
         # parent side): a node is direct or routed exactly once
@@ -953,6 +1113,56 @@ class Builder:
             for (ai, bj, nd), ei in b2["e"].items():
                 routed[(b2["bic"], b2["side"], nd)].append(ei)
         for _key, eis in routed.items():
+            self.row([(ei, 1.0) for ei in eis], -np.inf, 1.0)
+
+        # ---- layer-3 rows
+        for b3 in self.b3s:
+            b3i = b3["b3i"]
+            b2 = self.b2s[b3["parent"]]
+            pm = b2["ml"] if b3["side"] == "L" else b2["mr"]
+            va3 = b3["va"]
+            eis = list(b3["e"].values())
+            self.row([(va3, 2.0)] + [(ei, -1.0) for ei in eis],
+                     -np.inf, 0.0)
+            self.row([(va3, 1.0)] + [(b3["ml"][ai], -1.0)
+                                     for ai in b3["left"]], -np.inf, 0.0)
+            self.row([(va3, 1.0)] + [(b3["mr"][bj], -1.0)
+                                     for bj in b3["right"]], -np.inf, 0.0)
+            for ai in b3["left"]:
+                self.row([(b3["ml"][ai], 1.0), (va3, -1.0)], -np.inf, 0.0)
+            for bj in b3["right"]:
+                self.row([(b3["mr"][bj], 1.0), (va3, -1.0)], -np.inf, 0.0)
+            for (ai, bj, nd) in b3["edges"]:
+                ei = b3["e"][(ai, bj, nd)]
+                for other in (va3, b3["ml"][ai], b3["mr"][bj], pm[nd]):
+                    self.row([(ei, 1.0), (other, -1.0)], -np.inf, 0.0)
+                self.row([(ei, 1.0), (va3, -1.0), (b3["ml"][ai], -1.0),
+                          (b3["mr"][bj], -1.0)], -2.0, np.inf)
+            for s3, qv, mvars in (
+                    ("L", b3["qL"], [b3["ml"][ai] for ai in b3["left"]]),
+                    ("R", b3["qR"], [b3["mr"][bj] for bj in b3["right"]])):
+                Nside = len(mvars)
+                self.row([(qv, 2.0)] + [(mv, -1.0) for mv in mvars],
+                         -np.inf, 0.0)
+                self.row([(qv, -float(Nside - 1))]
+                         + [(mv, 1.0) for mv in mvars], -np.inf, 1.0)
+            for ai in b3["left"]:
+                cid = eg.cid_of[b3["sigsA"][ai]]
+                if cid in self.x_cls:
+                    self.row([(b3["ml"][ai], 1.0),
+                              (self.x_cls[cid], -1.0)], -np.inf, 0.0)
+            for bj in b3["right"]:
+                cid = eg.cid_of[b3["sigsB"][bj]]
+                if cid in self.x_cls:
+                    self.row([(b3["mr"][bj], 1.0),
+                              (self.x_cls[cid], -1.0)], -np.inf, 0.0)
+
+        # per-half routing disjointness at level 3
+        routed3 = defaultdict(list)
+        for b3 in self.b3s:
+            for (ai, bj, nd), ei in b3["e"].items():
+                routed3[(b3["parent"], b3["side"], nd)].append(ei)
+        for _key, eis in routed3.items():
             self.row([(ei, 1.0) for ei in eis], -np.inf, 1.0)
 
         # ---- C3: term coverage exactly once (own chain OR biclique
@@ -1075,7 +1285,7 @@ class Builder:
                      if xs[yi] > 0.5},
                "yt": {rid for rid, yi in self.y_term.items()
                       if xs[yi] > 0.5},
-               "bics": [], "b2s": [], "w": set()}
+               "bics": [], "b2s": [], "b3s": [], "w": set()}
         for bi, b in enumerate(self.bics):
             if xs[b["va"]] < 0.5:
                 continue
@@ -1098,6 +1308,17 @@ class Builder:
                           if xs[b2["mr"][bj]] > 0.5],
                 "routed": sorted({nd for (ai, bj, nd), ei
                                   in b2["e"].items() if xs[ei] > 0.5})})
+        for b3 in self.b3s:
+            if xs[b3["va"]] < 0.5:
+                continue
+            sol["b3s"].append({
+                "b3i": b3["b3i"],
+                "left": [ai for ai in b3["left"]
+                         if xs[b3["ml"][ai]] > 0.5],
+                "right": [bj for bj in b3["right"]
+                          if xs[b3["mr"][bj]] > 0.5],
+                "routed": sorted({nd for (ai, bj, nd), ei
+                                  in b3["e"].items() if xs[ei] > 0.5})})
         sol["w"] = {ci for ci, (_ks, _sig, _ov, wi)
                     in enumerate(self.clusters) if xs[wi] > 0.5}
         return sol
@@ -1174,6 +1395,7 @@ def emit_program(builder, sol):
     for bd in sol["bics"]:
         bc_per_pod[builder.bics[bd["bi"]]["ov"]].append(bd)
     b2_active = {d["b2i"]: d for d in sol["b2s"]}
+    b3_active = {d["b3i"]: d for d in sol.get("b3s", [])}
 
     def node_ref(sig, cid):
         if cid in sig_ref:
@@ -1230,7 +1452,8 @@ def emit_program(builder, sol):
                         formed=cids[nd] in builder.x_cls))
                 for b2 in b2_here:
                     b2ref = emit_b2(builder, values, b2, b,
-                                    b2_active[b2["b2i"]], sig_ref, tdom)
+                                    b2_active[b2["b2i"]], sig_ref, tdom,
+                                    b3_active)
                     args.append(b2ref)
                     coeffs.append(Fraction(1))
                     inps.append(list(flab))
@@ -1406,13 +1629,14 @@ def emit_program(builder, sol):
     return {"values": values, "outputs": outputs}
 
 
-def emit_b2(builder, values, b2, b, dec, sig_ref, tdom):
-    """Emit one active layer-2 biclique: two side sums (or skip-fold)
-    + one combine, output DIRECTLY in the parent side's frame
-    namespace (0..len(frame)-1) so the parent assembly reads it with
-    the identity input map. Side-sum internal labels live in a
-    disjoint synthetic namespace (SYN_BASE+2000+..) so the combine
-    step can use the parent frame ids without collision."""
+def emit_b2(builder, values, b2, b, dec, sig_ref, tdom, b3_active=None):
+    """Emit one active layer-2 biclique: two side assemblies (direct
+    nodes + active layer-3 combines, or skip-fold) + one combine,
+    output DIRECTLY in the parent side's frame namespace
+    (0..len(frame)-1) so the parent assembly reads it with the
+    identity input map. Side-sum internal labels live in a disjoint
+    synthetic namespace (SYN_BASE+2000+..) so the combine step can
+    use the parent frame ids without collision."""
     side = b2["side"]
     frame = b["key"][0] if side == "L" else b["key"][1]
     rolesL2, rolesR2, pairing = b2["key"]
@@ -1420,6 +1644,7 @@ def emit_b2(builder, values, b2, b, dec, sig_ref, tdom):
     pos_dom = [_fd[rl] for rl in frame]
     g = b2["graph"]
     L2BASE = SYN_BASE + 2000 + 100 * b2["b2i"]
+    b3_active = b3_active or {}
 
     side_ref, side_frame = {}, {}
     side_fold = {"L": Fraction(1), "R": Fraction(1)}
@@ -1431,8 +1656,16 @@ def emit_b2(builder, values, b2, b, dec, sig_ref, tdom):
         fd2 = {str(L2BASE + i): (pos_dom[role[1]] if role[0] == "f"
                                  else role[1])
                for i, role in enumerate(frame2)}
+        routed3 = set()
+        b3_here = []
+        for b3 in builder.b3s:
+            if b3["parent"] == b2["b2i"] and b3["side"] == s2 \
+                    and b3["b3i"] in b3_active:
+                b3_here.append(b3)
+                routed3.update(b3_active[b3["b3i"]]["routed"])
+        direct = [nd for nd in nds if nd not in routed3]
         args, coeffs, inps = [], [], []
-        for nd in nds:
+        for nd in direct:
             sig = sigs[nd]
             cid = builder.eg.cid_of[sig]
             if cid in sig_ref:
@@ -1446,6 +1679,12 @@ def emit_b2(builder, values, b2, b, dec, sig_ref, tdom):
             fp = proto.bc_node_axis_fp(sig, roles_c, frame2,
                                        formed=cid in builder.x_cls)
             inps.append([L2BASE + x for x in fp])
+        for b3 in b3_here:
+            b3ref = emit_b3(builder, values, b3, b2,
+                            b3_active[b3["b3i"]], sig_ref)
+            args.append(b3ref)
+            coeffs.append(Fraction(1))
+            inps.append(list(flab2))
         if len(args) == 1:
             side_ref[s2] = args[0]
             side_fold[s2] = coeffs[0]
@@ -1503,6 +1742,102 @@ def emit_b2(builder, values, b2, b, dec, sig_ref, tdom):
     return {"Value": vid}
 
 
+def emit_b3(builder, values, b3, b2, dec, sig_ref):
+    """Emit one active layer-3 biclique: two side sums (or skip-fold)
+    + one combine, output DIRECTLY in the parent layer-2 side's label
+    namespace (L2BASE(b2)+i) so the parent assembly reads it with the
+    identity input map."""
+    pside = b3["side"]
+    frame2p = b2["key"][0] if pside == "L" else b2["key"][1]
+    pos_dom2 = b2["_pos_dom"]
+    L2BASE = SYN_BASE + 2000 + 100 * b2["b2i"]
+    L3BASE = SYN_BASE + 300000 + 1000 * b3["b3i"]
+    plabels = [L2BASE + i for i in range(len(frame2p))]
+    rolesL3, rolesR3, pairing3 = b3["key"]
+    g = b3["graph"]
+
+    def dom3(role):
+        if role[0] == "f":
+            r2 = frame2p[role[1]]
+            return pos_dom2[r2[1]] if r2[0] == "f" else r2[1]
+        return role[1]
+
+    side_ref, side_frame = {}, {}
+    side_fold = {"L": Fraction(1), "R": Fraction(1)}
+    for s3, nds in (("L", dec["left"]), ("R", dec["right"])):
+        frame3 = rolesL3 if s3 == "L" else rolesR3
+        sigs = b3["sigsA"] if s3 == "L" else b3["sigsB"]
+        coef_of = b3["alpha"] if s3 == "L" else b3["beta"]
+        flab3 = [L3BASE + i for i in range(len(frame3))]
+        fd3 = {str(L3BASE + i): dom3(role)
+               for i, role in enumerate(frame3)}
+        args, coeffs, inps = [], [], []
+        for nd in nds:
+            sig = sigs[nd]
+            cid = builder.eg.cid_of[sig]
+            if cid in sig_ref:
+                args.append(sig_ref[cid][0])
+            else:
+                body, _cf, _cd = proto.canon_record(sig)
+                assert len(body) == 1
+                args.append({"Tensor": body[0][0]})
+            coeffs.append(coef_of[nd])
+            roles_c = g["node_roles"][(s3, nd)]
+            fp = proto.bc_node_axis_fp(sig, roles_c, frame3,
+                                       formed=cid in builder.x_cls)
+            inps.append([L3BASE + x for x in fp])
+        if len(args) == 1:
+            side_ref[s3] = args[0]
+            side_fold[s3] = coeffs[0]
+            side_frame[s3] = list(inps[0])
+            continue
+        vid = len(values)
+        values.append({"LinComb": {
+            "coeff": [[c_.numerator, c_.denominator] for c_ in coeffs],
+            "code": {"inputs": inps, "output": flab3, "domains": fd3},
+            "args": args}})
+        side_ref[s3] = {"Value": vid}
+        side_frame[s3] = flab3
+
+    synL, synR = {}, {}
+    for k, (fiL, fiR) in enumerate(pairing3):
+        synL[fiL] = L3BASE + 50 + k
+        synR[fiR] = L3BASE + 50 + k
+
+    def _gin3(s3, frame3, syn):
+        sf = side_frame[s3]
+        ident = [L3BASE + i for i in range(len(frame3))]
+        if sf == ident:
+            idxs = list(range(len(frame3)))
+        else:
+            idxs = [x - L3BASE for x in sf]
+        pairs = []
+        for i in idxs:
+            role = frame3[i]
+            if role[0] == "f":
+                pairs.append((plabels[role[1]], dom3(role)))
+            else:
+                pairs.append((syn[i], dom3(role)))
+        return pairs
+
+    ginL = _gin3("L", rolesL3, synL)
+    ginR = _gin3("R", rolesR3, synR)
+    comb_dom = {}
+    for l, d in ginL + ginR:
+        comb_dom[str(l)] = d
+    for i, fp in enumerate(plabels):
+        comb_dom[str(fp)] = pos_dom2[i]
+    fold = side_fold["L"] * side_fold["R"]
+    vid = len(values)
+    values.append({"Einsum": {
+        "coeff": [fold.numerator, fold.denominator],
+        "code": {"inputs": [[p[0] for p in ginL], [p[0] for p in ginR]],
+                 "output": plabels,
+                 "domains": comb_dom},
+        "args": [side_ref["L"], side_ref["R"]]}})
+    return {"Value": vid}
+
+
 # =====================================================================
 # G1 completeness: map proto's own solution into the e-graph var space
 # =====================================================================
@@ -1522,7 +1857,7 @@ def g1_check(problem, ext, verbose=True):
     rates = proto.wall_rates()
     pack = proto.solve_problem(problem, ext)
     bp = proto.build_problem(problem, ext, group=True)
-    b = Builder(bp, ext, depth=2)
+    b = Builder(bp, ext, depth=3)
     b.build()
     eg = b.eg
     xs = np.zeros(b.n)
@@ -1777,7 +2112,7 @@ def harness_check(problem_json, cand_json):
 
 
 def solve_and_emit(problem, ext, time_limit=300, objective="wall",
-                   depth=2):
+                   depth=3):
     """Full pipeline: build e-graph -> ILP extract -> emit -> hard
     self-check deltas."""
     t0 = time_mod.time()
@@ -1927,7 +2262,7 @@ def cmd_g3():
                        f"ccsd_gristmill.json")), ext)
     for obj in ("wall", "flop"):
         problem = load_problem(PROBLEMS["ccsd"], True)
-        out = solve_and_emit(problem, ext, objective=obj, depth=2)
+        out = solve_and_emit(problem, ext, objective=obj)
         sol = out["sol"]
         rect = [d for d in sol["bics"]
                 if len(d["left"]) >= 2 and len(d["right"]) >= 2]
@@ -1937,7 +2272,7 @@ def cmd_g3():
               f"wall {out['obj_wall']:.6f} | active bics "
               f"{len(sol['bics'])}, multi-left {len(multi)}, "
               f"rectangles {len(rect)}, layer-2 active "
-              f"{len(sol['b2s'])}")
+              f"{len(sol['b2s'])}, layer-3 active {len(sol['b3s'])}")
         cand = os.path.join(HERE, "out", f"egraph_g3_ccsd_{obj}.json")
         json.dump(out["program"], open(cand, "w"))
         print("  harness:", harness_check(PROBLEMS["ccsd"], cand))
@@ -1984,7 +2319,8 @@ def main():
         ext = {0: 16, 1: 64}
         sym = "nosym" not in sys.argv
         obj = "flop" if "flop" in sys.argv else "wall"
-        depth = 1 if "depth1" in sys.argv else 2
+        depth = (1 if "depth1" in sys.argv else
+                 2 if "depth2" in sys.argv else 3)
         path = PROBLEMS.get(name) or FIXTURES.get(name) or name
         problem = load_problem(path, sym)
         out = solve_and_emit(problem, ext, objective=obj, depth=depth)

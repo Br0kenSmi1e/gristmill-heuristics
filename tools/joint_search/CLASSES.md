@@ -66,7 +66,7 @@ landed classes.
   e-classes + combine e-nodes, recursion into side-sum expressions
   (PER PARENT SIDE — a cross-parent combine is unattributable under
   joint selection; cross-parent product sharing flows through the
-  interned classes), depth cap 2. Extraction (HiGHS): x per e-class,
+  interned classes), depth cap 3 (default). Extraction (HiGHS): x per e-class,
   y per e-node, va/ml/mr/e/u/q per biclique (both layers), C1 one
   recipe/class, C2 closure, C3 term coverage exactly once, C4
   activation >= 2 + support-containment + per-node routing
@@ -107,6 +107,11 @@ landed classes.
   truthmill::verify; fixed: sign != 1 forces the step). Lesson
   (recorded for the loop): G1 containment checks should run on
   held-out problems too — the alias class is invisible on train.
+  DEPTH-3 (added after the gates passed at depth 2): candidates exist
+  (96 on mp3, 29 on ccsd after the rank-one filter) but ZERO activate
+  under either objective anywhere on train — the recursion's value
+  saturates at depth 2 on this corpus (measured negative, battery
+  trials/20261207-164243 bit-identical ratios).
   VERDICT: the unified design is implementable end-to-end and beats
   the piecewise lattice everywhere it differs on train. Known POC
   restrictions (recorded in the module docstring): rank_one_decompose
