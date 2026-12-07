@@ -116,12 +116,22 @@ landed classes.
   344.0 → 186.1MB (1.85×), flop delta == 0 (flop-neutral), oracle
   green, probe-certified fit at the cap (96.6s at n=95 — the
   ccsd-scale probe time, recorded).
+  The remedy is IN the loop (plateau → witness composition →
+  fan-in-bound → stage finals + JIT order + certify probe): ccsd at
+  0.90× completes end-to-end in 4 iterations, final candidate
+  oracle-green at 186.1MB with flop ratio 0.9308 unchanged
+  (trials/20261207-180737).
   Small-scale loop behavior (full-window probes are exact there):
-  mp3 0.95× fits via probe ORDER alone (160.5 → 152.0MB, the emitted
-  order is not locally optimal on the e-graph mp3 DAG); adc2
-  0.90/0.95/0.98×: cut exhaustion in 2-4 iterations (no structure
-  fits — the space's floor IS the wall-optimal structure's peak);
-  ccd 0.95×: 11 iterations to exhaustion. Cut-defect fixes from the
+  mp3 0.95/0.97× fits via probe ORDER alone (160.5 → 152.0MB — the
+  emitted order is NOT locally optimal on the e-graph mp3 DAG, unlike
+  the C-022-era candidates; ordering is worth 5.3% there); adc2
+  0.90/0.95/0.98/0.99×: cut exhaustion in 2-4 iterations (no
+  structure fits — the space's floor IS the wall-optimal structure's
+  peak); ccd 0.95/0.97/0.99×: 11 iterations to exhaustion. No
+  cut-then-fit case exists at these caps: below-emitted caps are
+  either order-fixable (mp3) or space-exhausted/plateaued — at
+  (16,64) the wall-optimal structure is at/near the space's peak
+  floor everywhere except ccsd's fan-in (C-008). Cut-defect fixes from the
   falsifiability cycle: presence aggregates by summation with
   multiplicity (dict-collapse undercounted shared vars — the cut
   didn't bite); trec presence must be the rep's whole recipe set

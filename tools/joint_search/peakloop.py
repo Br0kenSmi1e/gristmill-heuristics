@@ -471,8 +471,55 @@ def peak_loop(problem, ext, cap, objective="wall", depth=3,
             log(f"[{it}] plateau: emitted peak unchanged for 3+ "
                 f"iterations ({pk_emit/2**20:.1f}MB) — cut crawl over "
                 f"an equal-objective family")
+            # diagnose the witness composition: if the peak co-live
+            # set is dominated by final-lincomb inputs (fan-in bound),
+            # the remedy is structural at the ASSEMBLY level (C-008
+            # staged reductions), invisible to extraction's linear
+            # currencies — apply it probe-side and certify
+            live, _ = colive_at_peak(list(range(n)), out_b, succ,
+                                     resident)
+            from collections import Counter as _C
+            fan = _C()
+            for v in live:
+                fan[unit_log[v][0]] += out_b[v]
+            nonfinal = sum(bytes_ for k, bytes_ in fan.items()
+                           if k != "final")
+            log(f"[{it}] witness composition: "
+                f"{dict((k, round(v/2**20,1)) for k, v in fan.items())}")
+            remedy = None
+            prog_s = stage_final_lincombs(prog)
+            order_s = postorder_schedule(prog_s)
+            prog_s = reorder_program(prog_s, order_s)
+            ns, ds, ss, obs, rs, ios = peakpos.dag_from_candidate(
+                problem, prog_s, ext)
+            pks = peakpos.serial_peak_direct(
+                list(range(ns)), obs, ss, rs, include_outputs=True)
+            log(f"[{it}] staged-finals remedy: peak "
+                f"{pks/2**20:.1f}MB (was {pk_emit/2**20:.1f}MB)")
+            remedy = {"staged_peak": pks, "n_staged": ns}
+            if pks <= cap:
+                lo, hi = probe_windows(ns, ds, ss, list(range(ns)),
+                                       slack)
+                t0 = time_mod.time()
+                pr = position_peak_ilp_windowed(
+                    ns, ds, ss, obs, rs, ios, lo, hi, cap=cap,
+                    time_limit=probe_tl)
+                remedy["certify_status"] = pr["status"]
+                remedy["certify_s"] = time_mod.time() - t0
+                log(f"[{it}] remedy certify probe: status "
+                    f"{pr['status']} ({remedy['certify_s']:.1f}s)")
+                if pr["peak"] is not None:
+                    iters.append(rec)
+                    return {"ok": True, "program": prog_s,
+                            "order": pr["order"], "peak": pks,
+                            "iters": iters, "cap": cap, "builder": b,
+                            "sol": sol, "remedy": "staged-finals",
+                            "remedy_rec": remedy,
+                            "total_s": time_mod.time() - t_start}
+            iters.append(rec)
             return {"ok": False, "reason": "plateau-equal-peak",
-                    "iters": iters, "cap": cap, "best_peak": pk_emit}
+                    "iters": iters, "cap": cap, "best_peak": pk_emit,
+                    "remedy": remedy}
         rec = {"iter": it, "n": n, "solve_s": solve_s,
                "flops": float(b.cf @ res.x) - b.flop_const,
                "wall": float(b.c @ res.x),

@@ -1173,3 +1173,21 @@ is 410MB > best actual peak 344MB — too conservative at tight caps
 
 Gate (c): both batteries all-green (trials/20261207-180301,
 trials/20261207-180343).
+
+### C-025 postscript: remedy integrated into the loop
+
+The staged-finals remedy is now part of the loop itself (plateau →
+witness composition check → stage finals + JIT order + certify probe
+→ fit): ccsd at cap 0.90× completes end-to-end in 4 iterations, final
+candidate oracle-green at 186.1MB with flop ratio 0.9308 unchanged
+(trials/20261207-180737). Cap scan on the smaller problems: mp3 fits
+at 0.95/0.97× via probe ORDER alone (5.3% — the e-graph mp3 DAG's
+emitted order is not locally optimal); adc2/ccd exhaust the space at
+every sub-emitted cap tried (0.90-0.99×) in 2-11 iterations. No
+cut-then-fit case exists at (16,64): below-emitted caps are either
+order-fixable or space-exhausted/plateaued — the wall-optimal
+structure is at the space's peak floor everywhere except ccsd's
+fan-in (C-008). Architectural conclusion recorded: C-008's value is
+invisible to the extraction's linear currencies (flop-neutral, wall
+slightly worse, R3(a) UB worse) — it belongs probe-side, and the loop
+is what deploys it.
