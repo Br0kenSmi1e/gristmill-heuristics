@@ -579,6 +579,7 @@ class Builder:
                     (b2 if b2 <= rates.l3_bytes else 0.0)
                 rec["live"] += po * 8.0 * nn
                 rid = len(self.term_recs)
+                rec["_rid"] = rid
                 self.term_recs.append(rec)
                 ids.append(rid)
             self._trecs[t] = ids
@@ -1328,16 +1329,30 @@ class Builder:
 # emission: the extracted subgraph IS the program
 # =====================================================================
 
-def emit_program(builder, sol):
+def emit_program(builder, sol, unit_log=None):
     """Emit one Program from a decoded extraction. Binary e-nodes ->
     Einsum steps; sum e-nodes (side assemblies) -> LinComb steps;
     orbit rides + cluster pre-sums + final lincombs mirror
     proto.emit_global's biclique path (block signs fold into e-node
     coeffs here instead of the final lincomb — the rep value emitted
-    IS the true term value)."""
+    IS the true term value).
+
+    unit_log (C-025): if a list is passed, it is extended with one
+    presence tag per emitted value (parallel to values). Tags:
+    ("cls", cid) class formations, ("trec", rid) term recipes,
+    ("bsum"/"bcomb", bi[, side]) layer-1 biclique ops,
+    ("b2sum"/"b2comb", b2i[, side]), ("b3sum"/"b3comb", b3i[, side]),
+    ("iperm", key) item orbit permutes (presence = the item),
+    ("wsum"/"wperm", ci) cluster ops (presence = the w var),
+    ("final", ov) final lincombs (always present). peakloop.py maps
+    tags to structure-var presence expressions for witness cuts."""
     eg = builder.eg
     terms = builder.terms
     values = []
+
+    def _tag(mark, n0):
+        if unit_log is not None:
+            unit_log.extend([mark] * (len(values) - n0))
 
     def child_input(ch):
         if ch[0] == "leaf":
@@ -1349,6 +1364,8 @@ def emit_program(builder, sol):
 
     def emit_enode(rp, sig_ref):
         """Emit one binary/unary e-node; returns (ref, out labels)."""
+        _etag = ("cls", rp["cls"]) if rp["cls"] is not None else \
+            ("trec", rp["_rid"])
         dom = rp["dom"]
         if rp["cb"] is None:
             ca = rp["ca"]
@@ -1365,6 +1382,8 @@ def emit_program(builder, sol):
                              "output": list(rp["out"]),
                              "domains": {str(l): dom[l] for l in labs}},
                     "args": [ref]}})
+                if unit_log is not None:
+                    unit_log.append(_etag)
                 ref = {"Value": vid}
             return ref, tuple(rp["out"])
         refa, la = child_input(rp["ca"])
@@ -1376,6 +1395,8 @@ def emit_program(builder, sol):
             "code": {"inputs": [la, lb], "output": list(rp["out"]),
                      "domains": {str(l): dom[l] for l in labs}},
             "args": [refa, refb]}})
+        if unit_log is not None:
+            unit_log.append(_etag)
         return {"Value": vid}, tuple(rp["out"])
 
     # ---- materialized classes, topo by factor count
@@ -1453,7 +1474,7 @@ def emit_program(builder, sol):
                 for b2 in b2_here:
                     b2ref = emit_b2(builder, values, b2, b,
                                     b2_active[b2["b2i"]], sig_ref, tdom,
-                                    b3_active)
+                                    b3_active, unit_log=unit_log)
                     args.append(b2ref)
                     coeffs.append(Fraction(1))
                     inps.append(list(flab))
@@ -1469,6 +1490,7 @@ def emit_program(builder, sol):
                     "code": {"inputs": [list(x) for x in inps],
                              "output": flab, "domains": fdom},
                     "args": args}})
+                _tag(("bsum", bi, side), vid)
                 side_ref[side] = {"Value": vid}
                 side_frame[side] = flab
             synL, synR = {}, {}
@@ -1508,6 +1530,7 @@ def emit_program(builder, sol):
                          "output": list(range(r)),
                          "domains": comb_dom},
                 "args": [side_ref["L"], side_ref["R"]]}})
+            _tag(("bcomb", bi), vid)
             bc_items.append(((bi, bd["sigK"]), {"Value": vid},
                              tuple(bd["sigK"] or ())))
 
@@ -1574,6 +1597,7 @@ def emit_program(builder, sol):
                          "output": list(range(r)),
                          "domains": dict(outdom)},
                 "args": [item_by_key[k][0] for k in ks]}})
+            _tag(("wsum", ci), vid)
             contribs.append(({"Value": vid}, Fraction(1)))
             for pi, rho in sig:
                 pi_inv = [pi.index(q) for q in range(r)]
@@ -1584,6 +1608,7 @@ def emit_program(builder, sol):
                              "output": [pi_inv[p] for p in range(r)],
                              "domains": dict(outdom)},
                     "args": [{"Value": vid}]}})
+                _tag(("wperm", ci), vid2)
                 contribs.append(({"Value": vid2}, rho))
             clustered.update(ks)
 
@@ -1604,6 +1629,7 @@ def emit_program(builder, sol):
                                  "output": [pi_inv[p] for p in range(r)],
                                  "domains": dict(outdom)},
                         "args": [ref]}})
+                    _tag(("iperm", key), vid)
                     contribs.append(({"Value": vid}, cf))
                 continue
             for pi, rho in (sig or ()):
@@ -1615,6 +1641,7 @@ def emit_program(builder, sol):
                              "output": [pi_inv[p] for p in range(r)],
                              "domains": dict(outdom)},
                     "args": [ref]}})
+                _tag(("iperm", key), vid)
                 contribs.append(({"Value": vid}, rho * base_cf))
 
         vid = len(values)
@@ -1625,11 +1652,13 @@ def emit_program(builder, sol):
                      "output": list(range(r)),
                      "domains": dict(outdom)},
             "args": [ref for ref, _ in contribs]}})
+        _tag(("final", pod["ov"]), vid)
         outputs.append(vid)
     return {"values": values, "outputs": outputs}
 
 
-def emit_b2(builder, values, b2, b, dec, sig_ref, tdom, b3_active=None):
+def emit_b2(builder, values, b2, b, dec, sig_ref, tdom, b3_active=None,
+              unit_log=None):
     """Emit one active layer-2 biclique: two side assemblies (direct
     nodes + active layer-3 combines, or skip-fold) + one combine,
     output DIRECTLY in the parent side's frame namespace
@@ -1681,7 +1710,8 @@ def emit_b2(builder, values, b2, b, dec, sig_ref, tdom, b3_active=None):
             inps.append([L2BASE + x for x in fp])
         for b3 in b3_here:
             b3ref = emit_b3(builder, values, b3, b2,
-                            b3_active[b3["b3i"]], sig_ref)
+                            b3_active[b3["b3i"]], sig_ref,
+                            unit_log=unit_log)
             args.append(b3ref)
             coeffs.append(Fraction(1))
             inps.append(list(flab2))
@@ -1695,6 +1725,8 @@ def emit_b2(builder, values, b2, b, dec, sig_ref, tdom, b3_active=None):
             "coeff": [[c_.numerator, c_.denominator] for c_ in coeffs],
             "code": {"inputs": inps, "output": flab2, "domains": fd2},
             "args": args}})
+        if unit_log is not None:
+            unit_log.append(("b2sum", b2["b2i"], s2))
         side_ref[s2] = {"Value": vid}
         side_frame[s2] = flab2
 
@@ -1739,10 +1771,13 @@ def emit_b2(builder, values, b2, b, dec, sig_ref, tdom, b3_active=None):
                  "output": list(range(len(frame))),
                  "domains": comb_dom},
         "args": [side_ref["L"], side_ref["R"]]}})
+    if unit_log is not None:
+        unit_log.append(("b2comb", b2["b2i"]))
     return {"Value": vid}
 
 
-def emit_b3(builder, values, b3, b2, dec, sig_ref):
+def emit_b3(builder, values, b3, b2, dec, sig_ref,
+              unit_log=None):
     """Emit one active layer-3 biclique: two side sums (or skip-fold)
     + one combine, output DIRECTLY in the parent layer-2 side's label
     namespace (L2BASE(b2)+i) so the parent assembly reads it with the
@@ -1796,6 +1831,8 @@ def emit_b3(builder, values, b3, b2, dec, sig_ref):
             "coeff": [[c_.numerator, c_.denominator] for c_ in coeffs],
             "code": {"inputs": inps, "output": flab3, "domains": fd3},
             "args": args}})
+        if unit_log is not None:
+            unit_log.append(("b3sum", b3["b3i"], s3))
         side_ref[s3] = {"Value": vid}
         side_frame[s3] = flab3
 
@@ -1835,6 +1872,8 @@ def emit_b3(builder, values, b3, b2, dec, sig_ref):
                  "output": plabels,
                  "domains": comb_dom},
         "args": [side_ref["L"], side_ref["R"]]}})
+    if unit_log is not None:
+        unit_log.append(("b3comb", b3["b3i"]))
     return {"Value": vid}
 
 
