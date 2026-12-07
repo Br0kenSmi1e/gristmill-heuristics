@@ -55,6 +55,39 @@ landed classes.
 
 ## Open
 
+- **C-026 SAT vertex-separation probe engine [ACTIVE DIRECTION —
+  seeded 2026-12-07, user decision]** — replace the position-ILP probe
+  inside the C-025 propose→probe→cut loop with a SAT encoding of
+  VERTEX SEPARATION (the literature name for min-peak ordering:
+  pathwidth; Díaz-Petit-Serna layout survey; Coudert-Mazauric-Nisse
+  B&B 2016; Lodha-Ordyniak-Szeider SAT 2017 encodings, reference impl
+  github.com/nehal73/SATencoding incl. pathset2sat). Rationale
+  (measured + literature): position-MIP is the known-weak encoding for
+  layout problems (our n>=31 cliff matches the literature's note);
+  SAT/order-based encodings are the strong form; rustsat-CaDiCaL
+  makes it Rust-native for the migration.
+  SEAT (unchanged from C-025): the probe is one component inside
+  peakloop.py's loop — extract (egraph ILP) -> probe -> targeted
+  co-live cut. Only the probe engine swaps; the loop, gates, and
+  records stay. Position-ILP (peakpos.py) demoted to CROSS-VALIDATION
+  oracle: run both engines on the same DAGs; any disagreement =
+  encoding bug, stop and fix (the ArrangementOracle pattern).
+  SCOPE of the probe: input = extracted DAG (~115 ops); encode
+  ordering vars + transitivity + separation bound; output = the
+  order (for emission), liveness intervals (for buffer packing /
+  in-place annotation — in-place = output into dead input's buffer),
+  and on cap-failure the bottleneck CO-LIVE WITNESS (from the
+  min-width order via decreasing-cap loop) for targeted cuts.
+  REQUIRED ADAPTATION (user-flagged): vertex separation counts
+  VERTICES, our cap is BYTES — encode weighted bounds as
+  cardinality/pseudo-boolean rows (sum weight_i·live_i <= cap), not a
+  plain count. rustsat cardinality support.
+  GATES: (a) min-width order byte-exact match vs peakpos where
+  peakpos solves (n<=29); (b) cap probes at ccsd scale — record time
+  (C-025's untested cell); (c) loop end-to-end reproduces C-025 gates
+  (battery green, no regression); (d) witness cuts are targeted
+  (small co-live sets, not whole-structure no-goods).
+
 - **C-025 peak integration: propose→probe→cut loop [GATES PASSED
   2026-12-07 — peakloop.py]** — memory scheduling via decomposition
   (egraph.py extract → peakpos.py probe → targeted cut), NOT the naive
