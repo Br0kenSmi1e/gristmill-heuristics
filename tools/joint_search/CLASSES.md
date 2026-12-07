@@ -55,44 +55,52 @@ landed classes.
 
 ## Open
 
-- **C-024 unified e-graph proof-of-concept [ACTIVE DIRECTION — seeded
-  2026-12-04, user decision]** — implement the full unified design
-  from the 2026-12-04 discussion as a PARALLEL module (egraph.py or
-  new; DO NOT edit proto.py — the C-023 session is working there).
-  Goal: prove the design is implementable end-to-end on the train set.
-  BUILD (one recursive procedure): bipartition terms -> intern halves
-  as e-classes by fingerprint (product nodes AND binary e-nodes appear
-  for free) -> group bipartitions by GraphKey -> BK WITHIN groups only
-  (structure-pruned, never raw-graph, never saving-pruned) -> realize
-  bicliques as side-sum e-classes + combine e-node -> recurse into the
-  side-sum expressions (remains stay at their layer) -> depth cap 2-3
-  -> base case atoms. Fingerprint interning everywhere (shared
-  side-sums merge; dedup is what keeps the hierarchy a DAG not a
-  tree). Reference: gristmill-rewrites src/biclique/ + biclique_gen.py
-  (layer-1 additive generator already in this style).
-  EXTRACTION (ILP, HiGHS only): variables = x per e-class, y per
-  e-node (posted prices, shape-determined FLOPs/bytes/wall), y_B +
-  side masks per biclique (e_ij = L_i AND R_j, exact linearization);
-  constraints = C1 one recipe per extracted class, C2 closure
-  (y_e <= x_child), C3 term coverage exactly once (own chain OR
-  biclique membership), C4 activation threshold >=2 +
-  support-containment + factor-disjointness, self-check hard gate
-  (model == emitted accounting, C-020 machinery).
-  EMISSION: the extracted subgraph IS the program (binary e-nodes ->
-  Einsum steps; sum e-nodes -> LinComb steps); harness verify +
-  oracle on every emitted candidate.
-  GATES (in order): G1 COMPLETENESS — the current scoreboard
-  structures are reachable in the e-graph (space contains them).
-  G2 EXTRACTION PARITY — ILP extraction reproduces the scoreboard
-  (mp3 0.656, ccd 0.992, ccsd 0.935, adc2 1.000) with self-check
-  delta == 0 and oracle green on all four. G3 BICLIQUE VALUE — do
-  ccsd's rectangles (5-6, measured by C-021 phase 2) ACTIVATE in the
-  optimum, and what do they buy?
-  OUT OF SCOPE for this POC: peak/positions (C-022 done), CP-SAT /
-  monolith (C-021 done), layer >3 recursion, Rust, mainline files.
-  Decision after gates: if parity + oracle green, the unified e-graph
-  REPLACES proto.py's build_universe + family machinery (retires the
-  B-0xx-prone layer); verdict recorded.
+- **C-024 unified e-graph proof-of-concept [GATES PASSED 2026-12-07 —
+  design proven end-to-end; replacement of proto.py's build_universe +
+  additive layer is the recorded follow-up, deferred to when the C-023
+  session releases proto.py]** — implemented as egraph.py (PARALLEL
+  module, proto.py untouched). Build: one recursive procedure —
+  bipartition terms, intern halves as e-classes by canonical-sig
+  fingerprint (product + binary e-nodes for free), GraphKey-grouped
+  bicliques via BK-within-groups (biclique_gen), realized as side-sum
+  e-classes + combine e-nodes, recursion into side-sum expressions
+  (PER PARENT SIDE — a cross-parent combine is unattributable under
+  joint selection; cross-parent product sharing flows through the
+  interned classes), depth cap 2. Extraction (HiGHS): x per e-class,
+  y per e-node, va/ml/mr/e/u/q per biclique (both layers), C1 one
+  recipe/class, C2 closure, C3 term coverage exactly once, C4
+  activation >= 2 + support-containment + per-node routing
+  disjointness; routed nodes relax formation linkage (x >= m - e2).
+  Emission: the extracted subgraph IS the program.
+  G1 COMPLETENESS: proto's own solutions map into the e-graph var
+  space on all four train problems — all rows satisfied, mapped flops
+  == proto's EXACTLY, mapped structures re-emit oracle-clean.
+  G2 PARITY (trials/20261207-161619, battery, all self-check deltas
+  == 0 flops/traffic/live, oracle green): mp3 0.6564 | ccd 0.9919 |
+  ccsd 0.9308 (BETTER than 0.9348) | adc2 1.000009 (bit-identical
+  structure to C-023's solution). Nosym: mp3 0.6568 / ccd 1.3813 /
+  ccsd 1.3195 / adc2 1.000009. Held-out: lambda 0.9641 (C-023: 0.9288
+  — a small held-out REGRESSION, noted), eom 0.9362 (better than
+  0.9418), ccsd_t 0.4100 (parity; total 10.1s — the ccsd_t budget
+  watch item stands). Budget: ccsd build 0.13s + solve 0.8s.
+  G3 BICLIQUE VALUE (ccsd): flop-objective optimum 0.92697 with 1 true
+  3x2 rectangle + 6 multi-left bicliques + 3 layer-2 combines active;
+  depth-1 ablation 0.93201 (== C-023's 0.93199 — layer-1 parity); the
+  LAYER-2 RECURSION buys 107M flops on ccsd (measured, first evidence
+  the recursion pays); stars-only ablation 1.0128 (the left-sum/
+  rectangle class is worth 1.84G = 8.6% of gristmill on ccsd —
+  load-bearing). Wall objective: ccsd 0.9109 (C-023: 0.9198).
+  Defects found by the falsifiability cycle (all in egraph.py, all
+  fixed before landing): layer-2 pricing used domain IDS not extents
+  (5.4G flop self-check residual on ccsd); empty-orbit-signature
+  class () skipped in the G1 mapping (falsy-tuple bug); row
+  materialization before var-finalization.
+  VERDICT: the unified design is implementable end-to-end and beats
+  the piecewise lattice everywhere it differs on train. Known POC
+  restrictions (recorded in the module docstring): rank_one_decompose
+  requires integral alpha ratios (false rejections are sound);
+  wall-objective self-check residuals at the per-step floor level
+  (1.5e-5..5.3e-3 s) match C-023's known smooth residuals.
 
 - **C-022 position-encoded peak memory in the lattice ILP [DONE
   2026-12-04 — gates passed at mp3/ccd; ccsd solve over the 14GB

@@ -1035,3 +1035,63 @@ the coverage rows are GLOBAL — reps double-covered (oracle False,
 flops ratio 103 pre-fix because the cap row missed the biclique
 flops... post-fix: oracle True, flops within cap). ccsd mono ramp
 with 3 active bicliques verifies.
+
+## C-024 unified e-graph proof-of-concept — GATES PASSED (2026-12-07)
+
+egraph.py (new parallel module; proto.py untouched — C-023 session).
+The unified design from the 2026-12-04 discussion implemented
+end-to-end: ONE recursive build (bipartition -> intern by canonical-sig
+fingerprint -> GraphKey-grouped BK bicliques -> realize as side-sum
+e-classes + combine -> recurse into side-sum expressions, per parent
+side, depth cap 2) + ILP extraction (HiGHS; x per class, y per binary
+e-node, biclique mask machinery on both layers; C1-C4) + direct
+emission (the extracted subgraph IS the program — no cover/DP layer,
+no splice).
+
+Design notes that mattered:
+- Extraction over binary e-nodes REPLACES proto's cover+dp2 pricing:
+  every internal tree node is an interned e-class, so internal-node
+  sharing across terms is in the space (a strict superset of the
+  cover space); per-step wall prices carry the dispatch floor, so the
+  model is slightly CLOSER to the emitted truth than proto's
+  dp_tree_wall sums (G1 mapped-wall sits 2.9e-5 above proto's
+  objective on ccsd — the floors).
+- Layer-2 recursion is PER PARENT SIDE (a combine mixing two parents'
+  nodes is unattributable under joint selection; the kernel's global
+  B2 is sound only because rewriting is sequential). Routed nodes
+  relax formation linkage (x >= m - e2) — a routed node's VALUE is
+  never formed (the B2 reads its halves).
+- Sign discipline: class values are canonical forms; every binary
+  e-node folds its children's instance signs (s_A*s_B) into its step
+  coeff; term values come out TRUE (no block-sign folding at the
+  final lincomb — unlike proto's emitter). Oracle green everywhere on
+  first landing after the pricing fixes.
+
+Gates (details in CLASSES.md C-024):
+- G1: proto's solutions map into the e-graph var space on all four
+  train problems; all rows satisfied; mapped flops == proto's exactly;
+  mapped structures re-emit oracle-clean.
+- G2 (trials/20261207-161619): battery all-green, self-check deltas
+  == 0 everywhere (flops/traffic/live). Train sym: mp3 0.6564 |
+  ccd 0.9919 | ccsd 0.9308 (beats C-023's 0.9348) | adc2 1.000009
+  (bit-identical to C-023's adc2 solution: same wall, same flops,
+  same clusters). Held-out: lambda 0.9641 (C-023 0.9288 — regression,
+  noted), eom 0.9362 (better), ccsd_t 0.4100 (parity; 10.1s total —
+  budget watch item for that problem stands).
+- G3 (ccsd flop objective): 0.92697 with 1 true 3x2 rectangle + 6
+  multi-left + 3 layer-2 combines active. Ablations: depth-1 0.93201
+  (== C-023 0.93199 parity) => the LAYER-2 RECURSION buys 107M flops
+  (first measured evidence the recursion pays); stars-only 1.0128 =>
+  the left-sum/rectangle class is worth 1.84G on ccsd (load-bearing).
+
+Regression proof: microtests pass; the standard battery
+(trials/20261207-161818) is all-green and bit-identical to the
+pre-C-024 numbers (egraph.py is additive-only).
+
+VERDICT (recorded per the entry): the unified e-graph is proven
+implementable and equals-or-beats the piecewise lattice ILP on every
+train problem with exact self-checks; REPLACEMENT of proto.py's
+build_universe + additive layer by egraph.py is the recorded
+follow-up, deferred until the C-023 session releases proto.py (the
+held-out lambda regression, -3.5pt vs C-023, should be understood
+before the flip — likely a space-shape difference worth one bisect).
