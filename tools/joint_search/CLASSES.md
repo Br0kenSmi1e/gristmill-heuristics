@@ -55,38 +55,52 @@ landed classes.
 
 ## Open
 
-- **C-026 SAT vertex-separation probe engine [ACTIVE DIRECTION —
-  seeded 2026-12-07, user decision]** — replace the position-ILP probe
-  inside the C-025 propose→probe→cut loop with a SAT encoding of
-  VERTEX SEPARATION (the literature name for min-peak ordering:
-  pathwidth; Díaz-Petit-Serna layout survey; Coudert-Mazauric-Nisse
-  B&B 2016; Lodha-Ordyniak-Szeider SAT 2017 encodings, reference impl
-  github.com/nehal73/SATencoding incl. pathset2sat). Rationale
-  (measured + literature): position-MIP is the known-weak encoding for
-  layout problems (our n>=31 cliff matches the literature's note);
-  SAT/order-based encodings are the strong form; rustsat-CaDiCaL
-  makes it Rust-native for the migration.
-  SEAT (unchanged from C-025): the probe is one component inside
-  peakloop.py's loop — extract (egraph ILP) -> probe -> targeted
-  co-live cut. Only the probe engine swaps; the loop, gates, and
-  records stay. Position-ILP (peakpos.py) demoted to CROSS-VALIDATION
-  oracle: run both engines on the same DAGs; any disagreement =
-  encoding bug, stop and fix (the ArrangementOracle pattern).
-  SCOPE of the probe: input = extracted DAG (~115 ops); encode
-  ordering vars + transitivity + separation bound; output = the
-  order (for emission), liveness intervals (for buffer packing /
-  in-place annotation — in-place = output into dead input's buffer),
-  and on cap-failure the bottleneck CO-LIVE WITNESS (from the
-  min-width order via decreasing-cap loop) for targeted cuts.
-  REQUIRED ADAPTATION (user-flagged): vertex separation counts
-  VERTICES, our cap is BYTES — encode weighted bounds as
-  cardinality/pseudo-boolean rows (sum weight_i·live_i <= cap), not a
-  plain count. rustsat cardinality support.
-  GATES: (a) min-width order byte-exact match vs peakpos where
-  peakpos solves (n<=29); (b) cap probes at ccsd scale — record time
-  (C-025's untested cell); (c) loop end-to-end reproduces C-025 gates
-  (battery green, no regression); (d) witness cuts are targeted
-  (small co-live sets, not whole-structure no-goods).
+- **C-026 SAT vertex-separation probe engine [GATES PASSED
+  2026-12-07 — the loop's probe is now SAT]** — satprobe-rs (Rust:
+  rustsat 0.7 + rustsat-cadical; pairwise ordering vars + full
+  transitivity + DAG precedence units + Tseitin liveness + WEIGHTED
+  pseudo-boolean separation rows per cut (bytes, not vertex counts;
+  pb::DynamicPolyWatchdog, incremental enforce_ub as assumptions for
+  the bisection descent)) + satprobe.py (the Python seat: DAG
+  marshalling, cross-validation, records). Liveness convention is
+  byte-exact vs peakpos.serial_peak_direct (include_outputs=true;
+  sinks ride a forced-last dummy vertex; the row at v folds b_v into
+  the RHS). The position-ILP is demoted to cross-validation oracle.
+  GATE (a) byte-exact vs peakpos where peakpos solves (6 battery
+  DAGs, n<=25): sat == direct(serial_peak_direct) == pinned-ILP(sat
+  order) EXACTLY on all six, each SAT min CERTIFIED by an
+  infeasible-at-(peak-1) proof (the position-ILP could never prove
+  these — its relaxation is degenerate, C-022). The ILP free-order
+  solve lands 8B (mp3) / 2048B (adc2) ABOVE the SAT-certified minimum
+  — HiGHS tolerance artifacts (fractional objectives observed); the
+  ILP model itself contains the SAT orders (pinned reproduces them
+  byte-exact). Recorded as: the SAT engine is sharper than the ILP
+  even at n<=25, by solver-tolerance margins.
+  GATE (b) the ccsd-scale cell, now fully answered (SAT vs the C-025
+  ILP numbers): cap=emit 0.1s (ILP: 3.3s; ccsd-nosym n=77: ILP
+  timed out at 120s, SAT 0.1s); below-boundary UNSAT INSTANT
+  (0.0-0.9s; ILP: >300s inconclusive); certified MIN-WIDTH at ccsd
+  scale: sym 344.05MB == emitted (unsat at -1B; the emitted order is
+  PROVEN optimal), nosym 296.05MB == emitted (proven), staged DAG
+  (n=100) 178.55MB certified vs the JIT order's 186.06 (the JIT
+  heuristic leaves 4.1% on the table — measured). Whole descent:
+  25-29 probes, 0.1-0.5s total (ILP: could not do it at all).
+  GATE (c) loop end-to-end reproduces C-025: ccsd 0.90x loop completes
+  (4 iterations; plateau -> fan-in diagnosis -> staged-finals remedy ->
+  certified fit at cap; certify probe now SAT: 0.2s vs 68-107s ILP);
+  adc2 0.90x cut-exhaustion in 2 iterations, ccd 0.95x in 8 — same
+  verdicts as the ILP engine. Batteries: run_battery all-green
+  (trials/20261207-183531), egraph battery all-green (183605).
+  GATE (d) witness cuts targeted: witnesses are the min-width order's
+  over-cap co-live sets (|S| ~ 25-28 values on ccsd, mapped to ~25
+  structure vars via unit_log presence tags) — never whole-structure
+  no-goods (which would be ~2300 vars on ccsd).
+  Toolchain note: the rustsat PyPI bindings (0.7.5) are write-only
+  (no solver, no CNF export) — the engine is therefore a real Rust
+  binary (tools/joint_search/satprobe-rs/, detached workspace,
+  rebuild recipe in its README; bindgen needs LIBCLANG_PATH +
+  BINDGEN_EXTRA_CLANG_ARGS on this machine). This is also the
+  Rust-native migration path the entry wanted.
 
 - **C-025 peak integration: propose→probe→cut loop [GATES PASSED
   2026-12-07 — peakloop.py]** — memory scheduling via decomposition

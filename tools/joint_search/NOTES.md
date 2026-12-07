@@ -1191,3 +1191,31 @@ fan-in (C-008). Architectural conclusion recorded: C-008's value is
 invisible to the extraction's linear currencies (flop-neutral, wall
 slightly worse, R3(a) UB worse) — it belongs probe-side, and the loop
 is what deploys it.
+
+## C-026 SAT vertex-separation probe engine — GATES PASSED (2026-12-07)
+
+The C-025 loop's probe engine is now SAT (vertex separation, the
+pathwidth layout literature: ordering vars + transitivity + weighted
+PB separation rows via rustsat's DynamicPolyWatchdog; CaDiCaL solves;
+satprobe-rs Rust binary + satprobe.py seat). peakpos.py demoted to
+cross-validation oracle as specified.
+
+Measured vs the position-ILP (C-025 cells): ccsd cap=emit 3.3s ->
+0.1s; ccsd-nosym cap=emit 120s-timeout -> 0.1s; below-boundary
+>300s-inconclusive -> INSTANT UNSAT with certificates; certified
+min-width at ccsd scale (never before possible): ccsd-sym emitted
+order PROVEN optimal (344.05MB, unsat at -1 byte), ccsd-nosym
+296.05MB proven optimal, staged DAG 178.55MB certified (the JIT
+heuristic order is 4.1% above min — the loop now certifies that gap
+instead of assuming it). Cross-validation: byte-exact vs the ILP
+model on all six n<=25 battery DAGs (sat == direct == pinned-ILP;
+ILP free-solve lands 8B/2048B above the certified min — HiGHS
+tolerance, recorded). Loop end-to-end reproduces C-025 gate (b) with
+the certify probe 0.2s (was 68-107s). Witness cuts stay targeted
+(|S| ~ 25-28 vs ~2300-var no-goods).
+
+Toolchain: rustsat PyPI 0.7.5 bindings are write-only (no solver/CNF
+export) -> the engine is a real Rust binary (rustsat +
+rustsat-cadical crates; build recipe in satprobe-rs/README.md —
+bindgen env vars needed on this machine). This is the recorded
+Rust-native path for the migration.

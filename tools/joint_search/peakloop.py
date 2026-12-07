@@ -428,7 +428,10 @@ def position_peak_ilp_windowed(n, deps, succ, out_b, resident,
 def peak_loop(problem, ext, cap, objective="wall", depth=3,
               max_iters=15, slack=20, probe_tl=120,
               r3a_prefilter=False, time_limit=300, verbose=True,
-              prob_path=None):
+              prob_path=None, engine="sat"):
+    """engine: "sat" (C-026 vertex-separation, rustsat-CaDiCaL — full
+    windows, certificates) or "ilp" (C-025 position-ILP neighborhood
+    probes, kept as the cross-validation oracle)."""
     """The propose->probe->cut loop at a peak-memory cap (bytes,
     outputs-included convention). Returns a record dict."""
     log = lambda *a: print(*a) if verbose else None  # noqa: E731
@@ -498,14 +501,24 @@ def peak_loop(problem, ext, cap, objective="wall", depth=3,
                 f"{pks/2**20:.1f}MB (was {pk_emit/2**20:.1f}MB)")
             remedy = {"staged_peak": pks, "n_staged": ns}
             if pks <= cap:
-                lo, hi = probe_windows(ns, ds, ss, list(range(ns)),
-                                       slack)
                 t0 = time_mod.time()
-                pr = position_peak_ilp_windowed(
-                    ns, ds, ss, obs, rs, ios, lo, hi, cap=cap,
-                    time_limit=probe_tl)
+                if engine == "sat":
+                    import satprobe
+                    spr = satprobe.cap_probe(problem, prog_s, ext, cap,
+                                             time_limit=probe_tl * 4)
+                    pr = {"status": {"sat": 0, "unsat": 2}.get(
+                              spr.get("status"), 1),
+                          "peak": spr.get("peak"),
+                          "order": spr.get("order")}
+                else:
+                    lo, hi = probe_windows(ns, ds, ss,
+                                           list(range(ns)), slack)
+                    pr = position_peak_ilp_windowed(
+                        ns, ds, ss, obs, rs, ios, lo, hi, cap=cap,
+                        time_limit=probe_tl)
                 remedy["certify_status"] = pr["status"]
                 remedy["certify_s"] = time_mod.time() - t0
+                remedy["certify_engine"] = engine
                 log(f"[{it}] remedy certify probe: status "
                     f"{pr['status']} ({remedy['certify_s']:.1f}s)")
                 if pr["peak"] is not None:
@@ -534,18 +547,33 @@ def peak_loop(problem, ext, cap, objective="wall", depth=3,
             final = (prog, list(range(n)), pk_emit, b, sol)
             log(f"[{it}] FIT (emitted order)")
             break
-        # ---- PROBE (neighborhood around the emitted order)
-        lo, hi = probe_windows(n, deps, succ, list(range(n)), slack)
-        t0 = time_mod.time()
-        pr = position_peak_ilp_windowed(n, deps, succ, out_b, resident,
-                                        is_output, lo, hi, cap=cap,
-                                        time_limit=probe_tl)
-        probe_s = time_mod.time() - t0
+        # ---- PROBE
+        if engine == "sat":
+            import satprobe
+            t0 = time_mod.time()
+            spr = satprobe.cap_probe(problem, prog, ext, cap,
+                                     time_limit=probe_tl)
+            probe_s = time_mod.time() - t0
+            # normalize to the ILP probe's record shape
+            pr = {"status": {"sat": 0, "unsat": 2}.get(
+                      spr.get("status"), 1),
+                  "peak": spr.get("peak"), "order": spr.get("order"),
+                  "nvars": spr.get("nvars")}
+            rec["probe_engine"] = "sat"
+            rec["probe_solve_s"] = spr.get("solve_s")
+        else:
+            lo, hi = probe_windows(n, deps, succ, list(range(n)), slack)
+            t0 = time_mod.time()
+            pr = position_peak_ilp_windowed(n, deps, succ, out_b,
+                                            resident, is_output, lo, hi,
+                                            cap=cap, time_limit=probe_tl)
+            probe_s = time_mod.time() - t0
+            rec["probe_engine"] = "ilp"
         rec["probe_s"] = probe_s
         rec["probe_status"] = pr["status"]
         rec["probe_nvars"] = pr["nvars"]
-        log(f"[{it}] probe(slack={slack}): status {pr['status']} "
-            f"({probe_s:.1f}s, {pr['nvars']}v)")
+        log(f"[{it}] probe({rec['probe_engine']}): status "
+            f"{pr['status']} ({probe_s:.1f}s, {pr['nvars']}v)")
         iters.append(rec)
         if pr["peak"] is not None and pr["peak"] <= cap * (1 + 1e-9):
             # feasible: re-emit in the probe's order
@@ -566,12 +594,32 @@ def peak_loop(problem, ext, cap, objective="wall", depth=3,
                 f"({pk2/2**20:.1f}MB <= cap)")
             break
         # ---- CUT: witnesses = the distinct co-live sets at ALL
-        # positions over the cap (the emitted order's violations).
+        # positions over the cap. C-026: with the SAT engine, the
+        # witness order is the MIN-WIDTH order (bisection descent),
+        # not the emitted order — the bottleneck set of the best
+        # achievable order (a strictly more targeted witness).
+        if engine == "sat":
+            import satprobe
+            t0 = time_mod.time()
+            mw = satprobe.minwidth(problem, prog, ext, cap0=pk_emit,
+                                   time_limit=probe_tl * 4)
+            rec["minwidth_s"] = time_mod.time() - t0
+            rec["minwidth_peak"] = mw.get("peak")
+            if mw.get("order") is not None:
+                worder = mw["order"]
+                log(f"[{it}] min-width order peak "
+                    f"{mw['peak']/2**20:.1f}MB "
+                    f"({rec['minwidth_s']:.1f}s) — witness source")
+            else:
+                worder = list(range(n))
+        else:
+            worder = list(range(n))
+        # positions over the cap (the witness order's violations).
         # Presence expressions aggregate by SUMMATION (multiplicity
         # matters: the cut counts materialized witness VALUES, and
         # two values can share a presence var — dict-collapse would
         # under-count and the cut would not bite; measured).
-        witnesses = colive_sets_over_cap(list(range(n)), out_b, succ,
+        witnesses = colive_sets_over_cap(worder, out_b, succ,
                                          resident, cap)
         ncut = 0
         for live, pos, bytes_ in witnesses:
