@@ -55,6 +55,37 @@ landed classes.
 
 ## Open
 
+- **C-025 peak integration: propose→probe→cut loop [ACTIVE DIRECTION
+  — seeded 2026-12-04, user decision]** — add memory scheduling to the
+  e-graph pipeline via decomposition, NOT the naive joint (measured:
+  joint structure×position OOM'd at ccsd, 232k vars — conditional-
+  inventory tax + loose windows). The loop (both halves already exist
+  and are verified):
+  1. EXTRACT (egraph.py ILP, HiGHS) proposes structure; optional
+     R3(a) conservative order-free peak bound as a cheap pre-filter
+     row (C-020; measured 1.05-1.63× overestimate — pre-filter only).
+  2. PROBE with peakpos.py on the EXTRACTED DAG: position binaries
+     over the CHOSEN ops only. NOTE (user): L is DERIVED per
+     candidate from the DAG (mp3 8, ccd 24, ccsd 83, adc2 27) — never
+     a constant, never the naive joint's 2× padding cap. Windows tight
+     because structure is fixed. Feasibility probes are the
+     measured-fast mode (ccd 0.5s); warm-start with emitted order
+     (measured within 0.3% of optimal).
+  3. CUT on infeasible probe: targeted cuts from the probe witness
+     (the set of nodes simultaneously live at the violation: "not all
+     of these co-materialized") — converges faster than whole-
+     structure no-goods. Re-solve, repeat until a structure passes.
+     Plateau-safe: feasibility loop, stop at FIRST fit.
+  4. EMIT in the probe's position order; hard self-check: model peak
+     == direct peak of emitted program (byte-exact, C-022 gates).
+  GATES: (a) reproduce C-022 byte-exactness on the battery DAGs;
+  (b) ccsd-scale loop completes — this is the UNTESTED cell (joint
+  OOM'd; position-only cap probe at ccsd scale was never run —
+  record the probe time either way); (c) no battery regression.
+  Certificates via decreasing-cap probe loop if needed.
+  OUT OF SCOPE: Rust, monolith/CP-SAT, proto.py replacement (deferred
+  until C-023 session releases proto.py).
+
 - **C-024 unified e-graph proof-of-concept [GATES PASSED 2026-12-07 —
   design proven end-to-end; replacement of proto.py's build_universe +
   additive layer is the recorded follow-up, deferred to when the C-023

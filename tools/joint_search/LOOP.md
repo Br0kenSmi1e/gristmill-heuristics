@@ -4,12 +4,12 @@
 > then `CLASSES.md` (what's been tried, with measured values), then
 > `NOTES.md` (history). Run the battery to see the current state:
 > `tools/joint_search/.venv/bin/python tools/joint_search/run_battery.py "<note"`
-> from the worktree root. The active direction is **C-024 unified
-> e-graph proof-of-concept** (CLASSES.md, top of Open section, seeded
-> 2026-12-04): implement the recursive bipartition↔biclique build +
-> ILP extraction as a PARALLEL module (do NOT edit proto.py — C-023
-> session is working there). C-022 DONE. Otherwise open work:
-> CLASSES.md Open section (C-023 biclique additive layer, C-008,
+> from the worktree root. The active direction is **C-025 peak
+> integration: propose→probe→cut loop** (CLASSES.md, top of Open
+> section, seeded 2026-12-04): memory scheduling via decomposition
+> (extract → peakpos probe → targeted cut), NOT the naive joint.
+> C-024 unified e-graph POC GATES PASSED; C-022 DONE. Otherwise open
+> work: CLASSES.md Open section (C-023 biclique additive layer, C-008,
 > C-014), BUGS.md.
 > The repo this branch lives in is shared with another agent — never edit
 > mainline files; never run timing commands except at milestones.
